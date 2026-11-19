@@ -1393,9 +1393,15 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         worker.m_store.ensure_initialized.assert_called_once_with()
         worker.m_store.register_buffer.assert_called_once()
 
-    def test_start_load_kv_sync(self):
-        worker = self._make_worker(extra_config={"load_async": False})
-        worker.m_store.get = MagicMock(return_value=[0])
+    @patch.object(torch.npu, "current_stream")
+    def test_start_load_kv_sync(self, current_stream):
+        worker = self._make_worker(extra_config={"backend": "mooncake", "load_async": False})
+
+        def get_after_stream_sync(keys, addrs, sizes):
+            current_stream.return_value.synchronize.assert_called_once_with()
+            return [0]
+
+        worker.m_store.get.side_effect = get_after_stream_sync
         # Setup token database
         worker.token_database.set_group_buffers({0: [1000, 2000]}, {0: [160]})
 

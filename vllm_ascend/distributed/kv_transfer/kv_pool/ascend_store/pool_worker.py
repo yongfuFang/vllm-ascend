@@ -1047,6 +1047,10 @@ class KVPoolWorker:
                 key_list_c[:3],
             )
             load_get_start = time.perf_counter()
+            if self.backend_name == "mooncake" and self.kv_role == "kv_producer":
+                # The direct GET writes outside the NPU compute stream.
+                # Complete earlier compute-stream work before restoring these pages.
+                torch.npu.current_stream().synchronize()
             ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
             self._record_kv_connector_operation(
                 "load_get",
