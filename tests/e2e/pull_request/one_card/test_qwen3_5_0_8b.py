@@ -19,12 +19,23 @@
 import huggingface_hub
 from huggingface_hub import snapshot_download as hf_snapshot_download
 from vllm.assets.image import ImageAsset
+from vllm.transformers_utils.utils import maybe_model_redirect
 
 from tests.e2e.conftest import VllmRunner, qwen_prompt, wait_until_npu_memory_free
 
 LONG_TEXT_PREFIX = " ".join(
     f"Record {index} has value {index * index + 17} and checksum {index * 7919 % 100003}." for index in range(150)
 )
+
+
+def _model_path(model_name: str) -> str:
+    redirected = maybe_model_redirect(model_name)
+    if redirected != model_name:
+        return redirected
+    return hf_snapshot_download(
+        model_name,
+        local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+    )
 
 
 @wait_until_npu_memory_free()
@@ -40,10 +51,7 @@ def test_mamba_ssm_multimodal_reasoning_mtp_full_decode_only():
     images = [image] * len(img_questions)
     prompts = qwen_prompt(img_questions)
 
-    model_path = hf_snapshot_download(
-        "Qwen/Qwen3.5-0.8B",
-        local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
-    )
+    model_path = _model_path("Qwen/Qwen3.5-0.8B")
     with VllmRunner(
         model_path,
         dtype="bfloat16",
@@ -78,10 +86,7 @@ def test_mamba_ssm_multimodal_reasoning_mtp_full_decode_only():
 @wait_until_npu_memory_free()
 def test_hybrid_prefix_match_unit_cached_output_consistency():
     """Verify fine-grained hybrid prefix hits preserve generated tokens."""
-    model_path = hf_snapshot_download(
-        "Qwen/Qwen3.5-0.8B",
-        local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
-    )
+    model_path = _model_path("Qwen/Qwen3.5-0.8B")
     prompts = [
         LONG_TEXT_PREFIX + "\nQuestion: What is the capital of France?",
         LONG_TEXT_PREFIX + "\nQuestion: What is the capital of Japan?",

@@ -1,0 +1,235 @@
+version: "2.0"
+
+workflow:
+  stages:
+    ut上传:
+      requires:
+        - ut
+    e2e上传:
+      requires:
+        - e2e
+
+stages:
+- ut
+- ut上传
+- e2e
+- e2e上传
+
+jobs:
+  ut:
+    stage: ut
+    component: common-ut@guian_ci
+    config:
+      execute:
+        isAllowSkip: true
+    inputs:
+      image: hcr.meta-guian02.guian.hw-a3.local/antsys/vllm:release_0.32.0_1111_202611131035
+      script: |
+        set -e
+        # 安装vllm-ascend
+        lscpu
+        free -h
+        export MAX_JOBS=8
+        export OPS_CPU_NUMBER=8
+        export CMAKE_BUILD_PARALLEL_LEVEL=8
+        export VLLM_VERSION=0.32.0
+
+        cd /home/jenkins/agent/aci/codeWorkspace/vllm_hpu-release/release-v0.32.0-20261111 && VLLM_TARGET_DEVICE=empty pip install . --no-deps -i https://pypi.antfin-inc.com/simple/
+
+        pip uninstall -y vllm-ascend
+        echo 'start install vllm-ascend'
+        date
+        export VLLM_ASCEND_BUILD_CACHE_DIR=~/.cache/vllm-ascend
+        cd /home/jenkins/agent/aci/codeWorkspace/vllm-ascend_${{vcs.ref}}
+        COMPILE_CUSTOM_KERNELS=1 pip install -v . --no-deps --no-build-isolation -i https://pypi.antfin-inc.com/simple/
+        echo 'end install vllm-ascend'
+        date
+
+        echo 'start download model'
+        date
+        /a2inference/linkeci/model-cli-linux-amd64 pull hcr.meta-guian02.guian.hw-a3.local/aistudio/modelhub_120949_qwen3-8b:114600081_20260313165403
+        echo 'end download model'
+        date
+
+        # 安装依赖
+        pip install modelscope pytest-mock pytest-asyncio ray coverage xlite sentence-transformers pyarrow==19.0.1 datasets==3.6.0
+        . /usr/local/Ascend/ascend-toolkit/set_env.sh
+        unset -v PYTORCH_NPU_ALLOC_CONF
+
+        # 执行ut
+        export VLLM_MODEL_REDIRECT_PATH=./tests/model-redirect.json
+        export VLLM_WORKER_MULTIPROC_METHOD=spawn
+        python tests/run_ut.py --coverage tests/ut || true
+
+        tar -cvf outputs.tar tests/outputs/
+        OBSUTIL_PATH1="/a2inference/linkeci"
+        obs_path="$OBSUTIL_PATH1"
+        echo "obsutil 文件路径为：$obs_path"
+        chmod 755 $obs_path/obsutil
+        touch ~/.obsutilconfig.h2.zz307326
+        set +x
+        $obs_path/obsutil config -i KM1C5TWVYIMYMXFOUMIH -k ${{secrets.obsSk}} -e obs.cn-wulan.cloud.wulan-ai.iaas.antgroup-inc.cn -config ~/.obsutilconfig.h2.zz307326
+        result_prefix="obs://common-h2/zz307326/ci_result/${{pipeline.id}}/ut"
+        echo "UT result prefix: $result_prefix"
+        $obs_path/obsutil cp -config ~/.obsutilconfig.h2.zz307326 outputs.tar "$result_prefix/outputs.tar"
+        $obs_path/obsutil cp -config ~/.obsutilconfig.h2.zz307326 tests/outputs/ut-coverage/results.xml "$result_prefix/results.xml"
+        $obs_path/obsutil cp -config ~/.obsutilconfig.h2.zz307326 tests/outputs/ut-coverage/coverage.xml "$result_prefix/coverage.xml"
+        echo "Download UT report: obsutil_linux_amd64_*/obsutil cp -config ~/.obsutilconfig.h2.zz307326 $result_prefix/results.xml ./results.xml"
+        echo "Download UT logs: obsutil_linux_amd64_*/obsutil cp -config ~/.obsutilconfig.h2.zz307326 $result_prefix/outputs.tar ./outputs.tar"
+      labelsSite: sigma-guian02-aidc-test
+      npuType: hpu910
+      npuNum: 1
+      resourceClass: XL
+      enableArtifacts: false
+      gitUrls:
+        - "https://code.alipay.com/Theta/vllm.git"
+        - "https://code.alipay.com/Theta/vllm-ascend.git"
+      branches:
+        - "hpu-release/release-v0.32.0-20261111"
+        - "${{vcs.ref}}"
+
+  ut上传:
+    stage: ut上传
+    component: common-ut
+    config:
+      afterExecute:
+        checkRule:
+          - ${{outputs.caseFailCount}} = 0
+    inputs:
+      image: aci/utf-8_jdk-1.8.0_172_b245_mvn-3.2.5:20201225
+      script: |
+        set -e
+        wget -O obsutil_linux_amd64.tar.gz https://obs-community.obs.cn-north-1.myhuaweicloud.com/obsutil/current/obsutil_linux_amd64.tar.gz
+        tar -xvf obsutil_linux_amd64.tar.gz
+        chmod 755 obsutil_linux_amd64_*/obsutil
+        mkdir -p testresults
+        set +x
+        touch ~/.obsutilconfig.h2.zz307326
+        obsutil_linux_amd64_*/obsutil config -i KM1C5TWVYIMYMXFOUMIH -k ${{secrets.obsSk}} -e obs.cn-wulan.cloud.wulan-ai.iaas.antgroup-inc.cn -config ~/.obsutilconfig.h2.zz307326
+        result_prefix="obs://common-h2/zz307326/ci_result/${{pipeline.id}}/ut"
+        echo "UT results source: $result_prefix/results.xml"
+        echo "UT results download command: obsutil_linux_amd64_*/obsutil cp -config ~/.obsutilconfig.h2.zz307326 $result_prefix/results.xml ./results.xml"
+        echo "UT coverage download command: obsutil_linux_amd64_*/obsutil cp -config ~/.obsutilconfig.h2.zz307326 $result_prefix/coverage.xml ./coverage.xml"
+        echo "UT outputs download command: obsutil_linux_amd64_*/obsutil cp -config ~/.obsutilconfig.h2.zz307326 $result_prefix/outputs.tar ./outputs.tar"
+        obsutil_linux_amd64_*/obsutil cp -config ~/.obsutilconfig.h2.zz307326 "$result_prefix/results.xml" ./testresults/results.xml
+        obsutil_linux_amd64_*/obsutil cp -config ~/.obsutilconfig.h2.zz307326 "$result_prefix/coverage.xml" ./testresults/coverage.xml
+        ls testresults
+      resourceClass: M
+      enableArtifacts: false
+      caseReportPath: "testresults/results.xml"
+      coverageReportPath: "testresults/coverage.xml"
+
+  e2e:
+    stage: e2e
+    component: common-ut@guian_ci
+    config:
+      execute:
+        isAllowSkip: true
+    inputs:
+      image: hcr.meta-guian02.guian.hw-a3.local/antsys/vllm:release_0.32.0_1111_202611131035
+      script: |
+        set -e
+        # 安装vllm-ascend
+        lscpu
+        free -h
+        export MAX_JOBS=8
+        export OPS_CPU_NUMBER=8
+        export CMAKE_BUILD_PARALLEL_LEVEL=8
+        export VLLM_VERSION=0.32.0
+
+        cd /home/jenkins/agent/aci/codeWorkspace/vllm_hpu-release/release-v0.32.0-20261111 && VLLM_TARGET_DEVICE=empty pip install . --no-deps -i https://pypi.antfin-inc.com/simple/
+
+        pip uninstall -y vllm-ascend
+        echo 'start install vllm-ascend'
+        date
+        export VLLM_ASCEND_BUILD_CACHE_DIR=~/.cache/vllm-ascend
+        cd /home/jenkins/agent/aci/codeWorkspace/vllm-ascend_${{vcs.ref}}
+        COMPILE_CUSTOM_KERNELS=1 pip install -v . --no-deps --no-build-isolation -i https://pypi.antfin-inc.com/simple/
+        echo 'end install vllm-ascend'
+        date
+
+        # 下载模型
+        /a2inference/linkeci/model-cli-linux-amd64 pull hcr.meta-guian02.guian.hw-a3.local/aistudio/modelhub_120943_qwen3-0.6b:69300044_20250429132609
+        /a2inference/linkeci/model-cli-linux-amd64 pull hcr.meta-guian02.guian.hw-a3.local/aistudio/modelhub_120949_qwen3-8b:114600081_20260313165403
+        /a2inference/linkeci/model-cli-linux-amd64 pull hcr.meta-guian02.guian.hw-a3.local/aistudio/modelhub_35300007_qwen3-8b-dflash-b16:106100042_20260202181912
+        /a2inference/linkeci/model-cli-linux-amd64 pull hcr.meta-guian02.guian.hw-a3.local/aistudio/modelhub_41900013_qwen3.5-0.8b:112800048_20260304125902
+        /a2inference/linkeci/model-cli-linux-amd64 pull hcr.meta-guian02.guian.hw-a3.local/aistudio/modelhub_63300053_dspark_qwen3_8b_block7:135500128_20260721180109
+        /a2inference/linkeci/model-cli-linux-amd64 pull hcr.meta-guian02.guian.hw-a3.local/aistudio/modelhub_124271_qwen3-embedding-0.6b:124900085_20260514164657
+        /a2inference/linkeci/model-cli-linux-amd64 pull hcr.meta-guian02.guian.hw-a3.local/aistudio/modelhub_6500027_meta-llama-3.1-8b-instruct:75300095_20250626170659
+        /a2inference/linkeci/model-cli-linux-amd64 pull hcr.meta-guian02.guian.hw-a3.local/aistudio/modelhub_4700023_qwen3-reranker-0.6b:73400091_20250611102304
+        /a2inference/linkeci/model-cli-linux-amd64 pull hcr.meta-guian02.guian.hw-a3.local/aistudio/modelhub_121003_qwen3-30b-a3b:94700106_20251204174645
+        /a2inference/linkeci/model-cli-linux-amd64 pull hcr.meta-guian02.guian.hw-a3.local/aistudio/modelhub_71200090_qwen3-8b-speculator.eagle3:145000150_20260903151220
+        /a2inference/linkeci/model-cli-linux-amd64 pull hcr.meta-guian02.guian.hw-a3.local/aistudio/modelhub_18300006_qwen3-vl-8b-instruct:88600043_20251015103346
+        /a2inference/linkeci/model-cli-linux-amd64 pull hcr.meta-guian02.guian.hw-a3.local/aistudio/modelhub_40500010_qwen3.5-35b-a3b:111400049_20260225105534
+        /a2inference/linkeci/model-cli-linux-amd64 pull hcr.meta-guian02.guian.hw-a3.local/aistudio/modelhub_51000048_qwen3-30b-a3b-w8a8:122100125_20260421211354
+        /a2inference/linkeci/model-cli-linux-amd64 pull hcr.meta-guian02.guian.hw-a3.local/aistudio/modelhub_111893_qwen2.5-vl-7b-instruct:96200137_20251211205134
+
+        # 安装依赖
+        pip install modelscope pytest-mock pytest-asyncio ray coverage xlite sentence-transformers pyarrow==19.0.1 datasets==3.6.0
+        . /usr/local/Ascend/ascend-toolkit/set_env.sh
+        unset -v PYTORCH_NPU_ALLOC_CONF
+
+        # 执行e2e用例
+        export VLLM_MODEL_REDIRECT_PATH=./tests/model-redirect.json
+        export VLLM_USE_MODELSCOPE=True
+        export VLLM_WORKER_MULTIPROC_METHOD=spawn
+        python tests/run_pr_e2e.py --coverage || true
+
+        # 打包并上传e2e结果
+        tar -cvf outputs.tar tests/outputs/pull_request
+        OBSUTIL_PATH1="/a2inference/linkeci"
+        obs_path="$OBSUTIL_PATH1"
+        echo "obsutil 文件路径为：$obs_path"
+        chmod 755 $obs_path/obsutil
+        touch ~/.obsutilconfig.h2.zz307326
+        set +x
+        $obs_path/obsutil config -i KM1C5TWVYIMYMXFOUMIH -k ${{secrets.obsSk}} -e obs.cn-wulan.cloud.wulan-ai.iaas.antgroup-inc.cn -config ~/.obsutilconfig.h2.zz307326
+        result_prefix="obs://common-h2/zz307326/ci_result/${{pipeline.id}}/e2e"
+        echo "E2E result prefix: $result_prefix"
+        $obs_path/obsutil cp -config ~/.obsutilconfig.h2.zz307326 outputs.tar "$result_prefix/outputs.tar"
+        $obs_path/obsutil cp -config ~/.obsutilconfig.h2.zz307326 tests/outputs/pull_request/results.xml "$result_prefix/results.xml"
+        $obs_path/obsutil cp -config ~/.obsutilconfig.h2.zz307326 tests/outputs/pull_request/coverage.xml "$result_prefix/coverage.xml"
+        echo "Download E2E report: obsutil_linux_amd64_*/obsutil cp -config ~/.obsutilconfig.h2.zz307326 $result_prefix/results.xml ./results.xml"
+        echo "Download E2E logs: obsutil_linux_amd64_*/obsutil cp -config ~/.obsutilconfig.h2.zz307326 $result_prefix/outputs.tar ./outputs.tar"
+      labelsSite: sigma-guian02-aidc-test
+      npuType: hpu910
+      npuNum: 2
+      resourceClass: XL
+      enableArtifacts: false
+      gitUrls:
+        - "https://code.alipay.com/Theta/vllm.git"
+        - "https://code.alipay.com/Theta/vllm-ascend.git"
+      branches:
+        - "hpu-release/release-v0.32.0-20261111"
+        - "${{vcs.ref}}"
+
+  e2e上传:
+    stage: e2e上传
+    component: common-ut
+    config:
+      afterExecute:
+        checkRule:
+          - ${{outputs.caseFailCount}} = 0
+    inputs:
+      image: aci/utf-8_jdk-1.8.0_172_b245_mvn-3.2.5:20201225
+      script: |
+        set -e
+        wget -O obsutil_linux_amd64.tar.gz https://obs-community.obs.cn-north-1.myhuaweicloud.com/obsutil/current/obsutil_linux_amd64.tar.gz
+        tar -xvf obsutil_linux_amd64.tar.gz
+        chmod 755 obsutil_linux_amd64_*/obsutil
+        mkdir -p testresults
+        set +x
+        touch ~/.obsutilconfig.h2.zz307326
+        obsutil_linux_amd64_*/obsutil config -i KM1C5TWVYIMYMXFOUMIH -k ${{secrets.obsSk}} -e obs.cn-wulan.cloud.wulan-ai.iaas.antgroup-inc.cn -config ~/.obsutilconfig.h2.zz307326
+        result_prefix="obs://common-h2/zz307326/ci_result/${{pipeline.id}}/e2e"
+        echo "E2E results source: $result_prefix/results.xml"
+        echo "E2E results download command: obsutil_linux_amd64_*/obsutil cp -config ~/.obsutilconfig.h2.zz307326 $result_prefix/results.xml ./results.xml"
+        echo "E2E coverage download command: obsutil_linux_amd64_*/obsutil cp -config ~/.obsutilconfig.h2.zz307326 $result_prefix/coverage.xml ./coverage.xml"
+        echo "E2E outputs download command: obsutil_linux_amd64_*/obsutil cp -config ~/.obsutilconfig.h2.zz307326 $result_prefix/outputs.tar ./outputs.tar"
+        obsutil_linux_amd64_*/obsutil cp -config ~/.obsutilconfig.h2.zz307326 "$result_prefix/results.xml" ./testresults/results.xml
+        obsutil_linux_amd64_*/obsutil cp -config ~/.obsutilconfig.h2.zz307326 "$result_prefix/coverage.xml" ./testresults/coverage.xml
+        ls testresults
+      resourceClass: M
+      enableArtifacts: false
+      caseReportPath: "testresults/results.xml"
+      coverageReportPath: "testresults/coverage.xml"
