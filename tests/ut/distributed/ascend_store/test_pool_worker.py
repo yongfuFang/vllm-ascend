@@ -54,6 +54,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     LoadSpec,
     ReqMeta,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
 
 class TestDSparkPrefixRegistration(unittest.TestCase):
@@ -196,6 +197,39 @@ def make_worker(
         config.kv_events_config = MagicMock(enable_kv_cache_events=True)
 
     return create_kv_pool_worker(config, use_layerwise=use_layerwise, kv_cache_config=kv_cache_config)
+
+
+class TestKVPoolBackendLazyInit(unittest.TestCase):
+    def test_backend_lazy_init_for_model_architectures(self):
+        # Model paths may be generic mounts such as /home/admin/model. Use
+        # checkpoint architecture metadata, including multimodal wrappers.
+        cases = (
+            (None, False, False),
+            ([], False, False),
+            (None, True, True),
+            (["LlamaForCausalLM"], False, False),
+            (["Qwen3NextForCausalLM"], False, False),
+            (["DeepseekV4ForCausalLM"], True, True),
+            (["Qwen4ExpForCausalLM"], False, False),
+            (["Qwen4ExpForConditionalGenerationV2"], False, False),
+            (["Qwen4ExpForConditionalGeneration"], False, True),
+            (["OtherArchitecture", "Qwen4ExpForConditionalGeneration"], False, True),
+        )
+        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
+        for architectures, use_compress, expected in cases:
+            with self.subTest(architectures=architectures, use_compress=use_compress):
+                worker = KVPoolWorker.__new__(KVPoolWorker)
+                worker.use_compress = use_compress
+                worker.backend = "mooncake"
+                worker.vllm_config = SimpleNamespace(
+                    model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=architectures))
+                )
+                parallel_config = SimpleNamespace()
+                extra_config = {"backend": "mooncake"}
+                with patch(f"{module}.importlib.import_module") as import_module:
+                    backend = import_module.return_value.MooncakeBackend
+                    worker._init_backend(parallel_config, extra_config)
+                    backend.assert_called_once_with(parallel_config, lazy_init=expected, extra_config=extra_config)
 
 
 class TestPCPPoolWorker(unittest.TestCase):

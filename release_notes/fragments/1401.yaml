@@ -1,0 +1,6 @@
+pr: 1401
+entries:
+  - category: bugfix
+    text: Fixed FabricMem startup for Qwen3.8-Flash-Next by enabling deferred Mooncake initialization for Qwen4ExpForConditionalGeneration.
+    model: qwen3.8-flash-next
+    hardware: [A3]
