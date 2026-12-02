@@ -58,6 +58,18 @@ def embedding_runtime(monkeypatch):
         get_engram_dp_group=lambda: None,
         get_engram_dp_size=lambda: 1,
     )
+    # embedding.py also imports the node-local VMM module (backport of #21623);
+    # it must be stubbed the same way as .npu/.parallel, otherwise the empty
+    # __path__ on the parent package above breaks the relative import.
+    class _StubLocalSharedVmmBuffer:
+        pass
+
+    _stub(
+        monkeypatch,
+        f"{prefix}.local_shared_vmm",
+        EngramSharedInitError=RuntimeError,
+        LocalSharedVmmBuffer=_StubLocalSharedVmmBuffer,
+    )
     module = _load_module(
         monkeypatch,
         f"{prefix}.embedding",
