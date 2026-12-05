@@ -660,7 +660,16 @@ def _make_sampler_batch(req_idx: int = 0) -> SimpleNamespace:
     )
 
 
-def test_310p_mrv2_apply_top_k_top_p_masks_logits() -> None:
+@pytest.fixture
+def use_310p_sampling_profile(monkeypatch):
+    # These CPU tests exercise the 310P sampling path even in an A2 build.
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.sample.apply_top_k_top_p.get_current_hardware_profile",
+        lambda: get_hardware_profile(AscendDeviceType._310P),
+    )
+
+
+def test_310p_mrv2_apply_top_k_top_p_masks_logits(use_310p_sampling_profile) -> None:
     """Align with MRV1 ``tests/ut/sample/test_sampler.py`` mask checks.
 
     310P MRV2 calls the same Triton-free ``apply_top_k_top_p`` path; assert
@@ -693,7 +702,7 @@ def test_310p_mrv2_apply_top_k_top_p_masks_logits() -> None:
     assert finite_p.numel() < logits.shape[-1]
 
 
-def test_sampler_top_k_restricts_softmax_mass() -> None:
+def test_sampler_top_k_restricts_softmax_mass(use_310p_sampling_profile) -> None:
     """With temp>0, top-k must zero-out discarded tokens before inverse-CDF.
 
     vLLM clears top_k/top_p when temperature==0, so exercise the random path
@@ -723,7 +732,7 @@ def test_sampler_top_k_restricts_softmax_mass() -> None:
     assert int(out.sampled_token_ids.view(-1)[0].item()) == 1
 
 
-def test_sampler_top_k_one_matches_argmax_with_temperature() -> None:
+def test_sampler_top_k_one_matches_argmax_with_temperature(use_310p_sampling_profile) -> None:
     """top_k=1 leaves one candidate; sampled token equals global argmax."""
     import vllm_ascend._310p.worker.v2.sampler as sampler_mod
 
@@ -741,7 +750,7 @@ def test_sampler_top_k_one_matches_argmax_with_temperature() -> None:
     assert int(out.sampled_token_ids.view(-1)[0].item()) == int(logits.argmax(dim=-1).item())
 
 
-def test_sampler_top_p_restricts_softmax_mass() -> None:
+def test_sampler_top_p_restricts_softmax_mass(use_310p_sampling_profile) -> None:
     """top_p must drop the long tail before sampling (MRV1-style mask contract)."""
     import vllm_ascend._310p.worker.v2.sampler as sampler_mod
 
