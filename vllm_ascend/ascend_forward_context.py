@@ -481,6 +481,7 @@ class _ExtraForwardContextProxy:
         "padded_num_tokens",
         "sinks",
         "eplb_heat_collection_status",
+        "moe_route_before_gather",
     )
 
     def check_extra_attr(self, name: str):

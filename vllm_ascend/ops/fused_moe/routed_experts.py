@@ -30,7 +30,12 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import Un
 from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, select_moe_comm_method, use_cann_megamoe
+from vllm_ascend.ascend_forward_context import (
+    _EXTRA_CTX,
+    MoECommType,
+    select_moe_comm_method,
+    use_cann_megamoe,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.eplb.adaptor.vllm_adaptor import VllmEplbAdaptor
@@ -48,6 +53,11 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import (
 )
 from vllm_ascend.ops.fused_moe.moe_utils import get_moe_num_logical_experts
 from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAllGather
+from vllm_ascend.ops.fused_moe.route_before_gather import (
+    pack_router_topk,
+    should_route_before_gather,
+    unpack_router_topk,
+)
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, maybe_trans_nz
 
@@ -723,9 +733,37 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             sync_lora_context(self.quant_method, lora_context)
 
         num_source_tokens = hidden_states.shape[0]
+        # Route-before-gather (opt-in): expert selection is row-independent, so
+        # run it on the local rows and let prepare() gather the small
+        # [T, 2 * top_k] int32 (ids, weights) payload instead of the
+        # [T, num_experts] router logits.
+        route_before_gather = should_route_before_gather(
+            comm_is_allgather=comm_type is MoECommType.ALLGATHER,
+            has_router=self.router is not None,
+            is_sequence_parallel=self.moe_config.is_sequence_parallel,
+        )
+        packed_topk = None
+        num_topk = 0
+        if route_before_gather:
+            # The V4.1 hash router otherwise gathers input_ids to the global
+            # prepare() layout inside _compute_routing. These rows are already
+            # local and aligned with the local router logits, so flag the
+            # router to skip that gather for the duration of this call.
+            _EXTRA_CTX.moe_route_before_gather = True
+            try:
+                topk_weights, topk_ids = self._select_experts(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    enable_force_load_balance=enable_force_load_balance,
+                    input_ids=input_ids,
+                )
+            finally:
+                _EXTRA_CTX.moe_route_before_gather = False
+            packed_topk, num_topk = pack_router_topk(topk_ids, topk_weights)
+
         prepare_output = moe_comm_method.prepare(
             hidden_states=hidden_states,
-            router_logits=router_logits,
+            router_logits=packed_topk if route_before_gather else router_logits,
             # The SP model wrapper already shards and gathers the MoE sequence.
             replace_allreduce=self.moe_config.is_sequence_parallel,
             quant_type=self.quant_type,
@@ -737,12 +775,24 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         pertoken_scale = prepare_output.pertoken_scale
         if self.router is None:
             raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
-        topk_weights, topk_ids = self._select_experts(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            enable_force_load_balance=enable_force_load_balance,
-            input_ids=input_ids,
-        )
+        if route_before_gather:
+            # prepare() padded and gathered the packed payload with the same
+            # DP-then-PCP layout as hidden_states, so payload row i belongs to
+            # hidden_states row i -- no local-row offset assumption needed.
+            if router_logits.shape[0] != hidden_states.shape[0]:
+                raise RuntimeError(
+                    "route-before-gather payload rows "
+                    f"({router_logits.shape[0]}) do not match prepared hidden-state rows "
+                    f"({hidden_states.shape[0]})"
+                )
+            topk_ids, topk_weights = unpack_router_topk(router_logits, num_topk)
+        else:
+            topk_weights, topk_ids = self._select_experts(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+                enable_force_load_balance=enable_force_load_balance,
+                input_ids=input_ids,
+            )
         self.ascend_pertoken_scale = pertoken_scale
         self.ascend_mc2_mask = mc2_mask
         try:

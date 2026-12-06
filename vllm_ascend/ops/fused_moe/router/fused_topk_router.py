@@ -163,8 +163,13 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                 input_ids = input_ids.to(torch.int64)
                 tid2eid_ones = self.tid2eid.to(torch.int32) if self.tid2eid is not None else None
                 if _EXTRA_CTX.moe_comm_type == MoECommType.ALLGATHER:
-                    prepare_finalize = _EXTRA_CTX.moe_comm_method.prepare_finalize
-                    input_ids = prepare_finalize.all_gather_input_ids(input_ids)
+                    # Route-before-gather has already routed the local rows: the
+                    # ids are aligned with the local router logits and must not be
+                    # gathered to the global prepare() layout (prepare() has not
+                    # run yet, so that gather would also have no layout to use).
+                    if not _EXTRA_CTX.moe_route_before_gather:
+                        prepare_finalize = _EXTRA_CTX.moe_comm_method.prepare_finalize
+                        input_ids = prepare_finalize.all_gather_input_ids(input_ids)
                 else:
                     input_ids = _EXTRA_CTX.moe_comm_method.pad_and_split_input_ids(input_ids)
                 if _EXTRA_CTX.moe_comm_type != MoECommType.ALLGATHER and input_ids.numel() != router_logits.shape[0]:
