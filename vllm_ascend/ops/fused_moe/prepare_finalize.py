@@ -26,6 +26,7 @@ from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
+from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 
@@ -33,8 +34,46 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.lora.fused_moe import prepare_lora_indices
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_tokens_with_cat
+from vllm_ascend.ops.fused_moe.prepare_prequant import (
+    SCALE_PAD_VALUE,
+    pad_rows,
+    prequant_allowed_by_source,
+    prequant_applicable,
+    prequantize_int8,
+)
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
+
+# Quant schemes for which ``_prepare_with_ep_group`` hands quantized
+# activations to the dispatcher. One tuple per quantization branch below, so
+# the fail-fast guard and the branch that produces the int8/fp8/fp4 payload
+# stay in sync. W4A8 uses the same INT8 activation payload as W8A8; only the
+# expert weights differ.
+_EP_PREQUANT_INT8_TYPES = (QuantType.W8A8, QuantType.W4A8)
+_EP_PREQUANT_MXFP8_TYPES = (QuantType.W8A8MXFP, QuantType.W4A8MXFP)
+_EP_PREQUANT_MXFP4_TYPES = (QuantType.W4A4MXFP,)
+_EP_PREQUANT_QUANT_TYPES = (
+    _EP_PREQUANT_INT8_TYPES + _EP_PREQUANT_MXFP8_TYPES + _EP_PREQUANT_MXFP4_TYPES
+)
+
+
+def _warn_prequant_router_weight_conflict() -> None:
+    """Explain the once-per-process fallback when the guard vetoes COMM-6."""
+    logger.warning_once(
+        "apply_router_weight_on_input=True is incompatible with MoE prepare "
+        "pre-quantization: token_dispatch multiplies hidden_states by "
+        "topk_weights, which cannot run on int8 activations. Falling back to "
+        "the bf16 gather for this layer."
+    )
+
+
+def _warn_prequant_lora_conflict() -> None:
+    """Once-per-process note for LoRA-wrapped MoE layers."""
+    logger.warning_once(
+        "MoE LoRA with an int8 activation scheme requires unquantized "
+        "activations before expert routing; disabling MoE prepare "
+        "pre-quantization for LoRA models (bf16 gather)."
+    )
 
 
 class PrepareAndFinalize(ABC):
@@ -64,6 +103,7 @@ class PrepareAndFinalize(ABC):
         router_logits: torch.Tensor,
         replace_allreduce: bool = False,
         quant_type: QuantType = QuantType.NONE,
+        allow_prequant: bool = True,
     ) -> MoEPrepareOutput:
         """
         Prepare tensors before MoE computation. May involve:
@@ -76,6 +116,9 @@ class PrepareAndFinalize(ABC):
             router_logits (torch.Tensor): Router outputs, shape [num_tokens, num_experts]
             replace_allreduce (bool): Bypass default all-reduce behavior
             quant_type: none, w8a8, w4a8, mxfp8, or mxfp4
+            allow_prequant (bool): Caller's veto for COMM-6 pre-quantization.
+                Set to False when ``apply_router_weight_on_input`` is on, since
+                the dispatcher would scale int8 activations by topk_weights.
 
         Returns:
             MoEPrepareOutput:
@@ -132,6 +175,7 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
         router_logits: torch.Tensor,
         replace_allreduce: bool = False,
         quant_type=QuantType.NONE,
+        allow_prequant: bool = True,
     ) -> MoEPrepareOutput:
         """
         Preparation steps:
@@ -255,6 +299,7 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
         router_logits: torch.Tensor,
         replace_allreduce: bool = False,
         quant_type=QuantType.NONE,
+        allow_prequant: bool = True,
     ) -> MoEPrepareOutput:
         """
         Preparation steps:
@@ -385,6 +430,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         router_logits: torch.Tensor,
         replace_allreduce: bool = False,
         quant_type=QuantType.NONE,
+        allow_prequant: bool = True,
     ) -> MoEPrepareOutput:
         """
         Preparation steps:
@@ -393,24 +439,51 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         Returns:
             MoEPrepareOutput with global tensors.
         """
-        if self._use_ep_sequence_parallel():
-            return self._prepare_with_ep_group(hidden_states, router_logits, quant_type)
+        # Guard priority 1: if the MoE config ever carries
+        # ``apply_router_weight_on_input`` it wins here, before the call site's
+        # hint is even needed. Configs without the field defer to the caller.
+        allow_prequant = allow_prequant and prequant_allowed_by_source(self.moe_config, unknown=True)
+        # LoRA models must keep bf16 activations before routing: the
+        # W8A8/W4A8 quantized-LoRA path rejects int8 + dynamic scale. Decide
+        # from the layer wiring, which is identical on every rank, because the
+        # per-batch LoRA flag is local: under DP one rank can carry a LoRA
+        # request while another does not, and the gather payload dtype has to
+        # agree across the group.
+        lora_active = self.lora_context is not None
 
-        return self._prepare_with_dp_group(hidden_states, router_logits, replace_allreduce)
+        if self._use_ep_sequence_parallel():
+            return self._prepare_with_ep_group(hidden_states, router_logits, quant_type, allow_prequant)
+
+        return self._prepare_with_dp_group(
+            hidden_states, router_logits, replace_allreduce, quant_type, allow_prequant, lora_active
+        )
 
     def _prepare_with_ep_group(
-        self, hidden_states: torch.Tensor, router_logits: torch.Tensor, quant_type=QuantType.NONE
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        quant_type=QuantType.NONE,
+        allow_prequant: bool = True,
     ) -> MoEPrepareOutput:
+        # The EP path quantizes inside prepare for some schemes and has no
+        # bf16 fallback of its own, so unlike the DP path it must fail fast:
+        # silently handing int8 activations to token_dispatch (which scales
+        # them by topk_weights) would produce garbage.
+        if not allow_prequant and quant_type in _EP_PREQUANT_QUANT_TYPES:
+            raise RuntimeError(
+                "apply_router_weight_on_input is incompatible with int8 prequantized EP prepare; disable one of them"
+            )
+
         pertoken_scale = None
-        if quant_type == QuantType.W8A8:
-            hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
-        elif quant_type in (QuantType.W8A8MXFP, QuantType.W4A8MXFP):
+        if quant_type in _EP_PREQUANT_INT8_TYPES:
+            hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states, dst_type=torch.int8)
+        elif quant_type in _EP_PREQUANT_MXFP8_TYPES:
             hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
                 hidden_states,
                 dst_type=torch.float8_e4m3fn,
                 scale_alg=self.dynamic_mx_quant_scale_alg,
             )
-        elif quant_type == QuantType.W4A4MXFP:
+        elif quant_type in _EP_PREQUANT_MXFP4_TYPES:
             hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
                 hidden_states,
                 dst_type=torch_npu.float4_e2m1fn_x2,
@@ -439,28 +512,69 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         router_logits: torch.Tensor,
         replace_allreduce: bool = False,
         quant_type=QuantType.NONE,
+        allow_prequant: bool = True,
+        lora_active: bool = False,
     ) -> MoEPrepareOutput:
         """
         Preparation steps:
           1. Fetch max token count across DP group from forward context.
           2. Pad local tensors to that size.
-          3. All-gather across DP group to form global input tensor.
+          3. Optionally quantize hidden states to int8 (per token).
+          4. All-gather across DP group to form global input tensor.
+          5. Repeat the pad/gather for the PCP group.
+          6. If pre-quantized, all-gather the per-token scale alongside.
+
+        Pre-quantization is on by default (env=0 disables) and
+        only applies to int8 activation schemes. Per-token dynamic quant is
+        row-wise, so quantizing before the row-wise gathers is value-identical
+        to quantizing the gathered tensor; it just halves the bf16 payload.
+        Router logits stay bf16 (small, and gating needs the full range).
 
         Returns:
             MoEPrepareOutput with global tensors.
         """
+        self.num_tokens = hidden_states.shape[0]
+
+        # COMM-6: quantize before the collectives, so both the DP and the PCP
+        # all-gather move int8 activations instead of bf16. The scale is the
+        # dequant multiplier the grouped matmul would otherwise compute after
+        # the gather.
+        pertoken_scale = None
+        prequantize = prequant_applicable(quant_type, self.moe_config.dp_size, self.moe_config.pcp_size)
+        if prequantize:
+            if lora_active:
+                # Quantized MoE LoRA (W8A8/W4A8) requires bf16 activations
+                # before routing; int8 + dynamic scale raises downstream.
+                _warn_prequant_lora_conflict()
+                prequantize = False
+            elif not allow_prequant:
+                # Guard priority 2: the caller saw ``apply_router_weight_on_input``
+                # on the layer. Veto here (and say why once) instead of letting
+                # token_dispatch multiply int8 activations by topk_weights.
+                _warn_prequant_router_weight_conflict()
+                prequantize = False
+
         if self.moe_config.dp_size > 1:
             max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
 
-            self.num_tokens = hidden_states.shape[0]
             pad_size = max_tokens_across_dp - self.num_tokens
             if pad_size > 0:
                 hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
                 router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
 
+            # Pad in bf16 first, then quantize: the padding rows are zero
+            # activations, so their int8 payload matches what the legacy
+            # gather-then-quantize path would produce for the same rows.
+            if prequantize:
+                hidden_states, pertoken_scale = prequantize_int8(hidden_states)
+
             # All-gather across DP group
             hidden_states = self.moe_config.dp_group.all_gather(hidden_states, 0)
             router_logits = self.moe_config.dp_group.all_gather(router_logits, 0)
+            if pertoken_scale is not None:
+                pertoken_scale = self.moe_config.dp_group.all_gather(pertoken_scale, 0)
+        elif prequantize:
+            hidden_states, pertoken_scale = prequantize_int8(hidden_states)
 
         if self.moe_config.pcp_size > 1:
             max_tokens_across_pcp = _EXTRA_CTX.max_tokens_across_pcp
@@ -470,6 +584,11 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             if pad_size > 0:
                 hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
                 router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
+                if pertoken_scale is not None:
+                    # int8 zero rows dequantize to zero for any finite scale;
+                    # pad the scale with the neutral multiplier to keep the
+                    # dequant arithmetic finite on padding rows.
+                    pertoken_scale = pad_rows(pertoken_scale, max_tokens_across_pcp, SCALE_PAD_VALUE)
 
             hidden_states = get_pcp_group().all_gather(
                 hidden_states,
@@ -479,13 +598,18 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
                 router_logits,
                 dim=0,
             )
+            if pertoken_scale is not None:
+                pertoken_scale = get_pcp_group().all_gather(
+                    pertoken_scale,
+                    dim=0,
+                )
 
         return MoEPrepareOutput(
             hidden_states=hidden_states,
             router_logits=router_logits,
             mc2_mask=None,
             padded_hidden_states_shape=None,
-            pertoken_scale=None,
+            pertoken_scale=pertoken_scale,
         )
 
     def all_gather_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:

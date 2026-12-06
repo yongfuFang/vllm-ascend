@@ -49,6 +49,7 @@ from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     TMoECombineMetadata,
 )
 from vllm_ascend.ops.fused_moe.moe_utils import async_all_to_all, gather_from_sequence_parallel_region
+from vllm_ascend.ops.fused_moe.prepare_prequant import require_router_weight_input_dtype
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import should_skip_allreduce_across_dp_group
@@ -395,6 +396,9 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             assert topk_weights.dim() == 2, "`topk_weights` should be in shape (num_tokens, topk)"
             _, topk = topk_weights.shape
             assert topk == 1, "Only support topk=1 when `apply_router_weight_on_input` is True"
+            # Second line of defence for COMM-6: whichever prepare path ran,
+            # int8/fp8 activations must never reach this elementwise multiply.
+            require_router_weight_input_dtype(hidden_states.dtype)
             hidden_states = hidden_states * topk_weights.to(hidden_states.dtype)
         if (
             with_quant

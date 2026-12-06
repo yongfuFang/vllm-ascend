@@ -116,12 +116,14 @@ class MoECommMethod(ABC):
         router_logits: torch.Tensor,
         replace_allreduce: bool = False,
         quant_type: QuantType = QuantType.NONE,
+        allow_prequant: bool = True,
     ) -> MoEPrepareOutput:
         return self.prepare_finalize.prepare(
             hidden_states=hidden_states,
             router_logits=router_logits,
             replace_allreduce=replace_allreduce,
             quant_type=quant_type,
+            allow_prequant=allow_prequant,
         )
 
     def finalize(

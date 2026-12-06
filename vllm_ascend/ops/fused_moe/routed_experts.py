@@ -53,6 +53,7 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import (
 )
 from vllm_ascend.ops.fused_moe.moe_utils import get_moe_num_logical_experts
 from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAllGather
+from vllm_ascend.ops.fused_moe.prepare_prequant import prequant_allowed_by_source
 from vllm_ascend.ops.fused_moe.route_before_gather import (
     pack_router_topk,
     should_route_before_gather,
@@ -767,6 +768,11 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             # The SP model wrapper already shards and gathers the MoE sequence.
             replace_allreduce=self.moe_config.is_sequence_parallel,
             quant_type=self.quant_type,
+            # COMM-6 guard: ``token_dispatch`` scales hidden_states by
+            # topk_weights when ``apply_router_weight_on_input`` is set, which
+            # is invalid on the int8 activations prepare would produce. The
+            # layer owns the flag; if it is missing we refuse (conservative).
+            allow_prequant=prequant_allowed_by_source(self, unknown=False),
         )
         hidden_states = prepare_output.hidden_states
         router_logits = prepare_output.router_logits
