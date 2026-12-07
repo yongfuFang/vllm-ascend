@@ -280,6 +280,9 @@ class TestPrepareWithDpGroupPrequant(unittest.TestCase):
         self.mx_alg_patch = patch.object(prepare_finalize, "get_dynamic_mx_quant_scale_alg", return_value=0)
         self.mx_alg_patch.start()
         self.addCleanup(self.mx_alg_patch.stop)
+        self.device_patch = patch.object(prepare_finalize, "_device_supports_prequant", return_value=True)
+        self.device_patch.start()
+        self.addCleanup(self.device_patch.stop)
 
     def _make_layer(self, dp_size=2, pcp_size=2):
         self.moe_config.dp_size = dp_size
@@ -543,7 +546,18 @@ class TestPrepareWithDpGroupPrequant(unittest.TestCase):
         self.assertEqual(out.hidden_states.dtype, torch.int8)
         self.assertIsNotNone(out.pertoken_scale)
 
-    # -- EP-SP path: fail fast instead of silently quantizing ----------------
+    @patch.dict(os.environ, {PREQUANT_ENV: "1"})
+    def test_compatibility_device_keeps_bf16(self):
+        """310P-style dispatchers read no prepare-stage scale, so stay bf16."""
+        hidden_states, router_logits = self._inputs()
+        layer = self._make_layer()
+        with patch.object(self.prepare_finalize, "_device_supports_prequant", return_value=False):
+            out = layer.prepare(hidden_states, router_logits, quant_type=FakeQuantType("W8A8"))
+
+        self.assertEqual(out.hidden_states.dtype, torch.bfloat16)
+        self.assertIsNone(out.pertoken_scale)
+
+    # -- EP-SP path: veto falls back to bf16 --------------------------------
 
     def _ep_layer(self):
         self.moe_config.dp_size = 1
@@ -558,8 +572,8 @@ class TestPrepareWithDpGroupPrequant(unittest.TestCase):
         with patch.object(self.prepare_finalize.torch.ops, "vllm", fake_ops, create=True):
             yield
 
-    def test_ep_prequant_raises_for_router_weight_on_input(self):
-        """Flag True (or unknown => vetoed) must never reach int8 EP prepare."""
+    def test_ep_router_weight_veto_falls_back_to_bf16(self):
+        """Every quantized EP scheme stays bf16 when the caller vetoes."""
         hidden_states, router_logits = self._inputs()
         layer = self._ep_layer()
         for quant_type in (
@@ -569,13 +583,20 @@ class TestPrepareWithDpGroupPrequant(unittest.TestCase):
             QuantType.W4A8MXFP,
             QuantType.W4A4MXFP,
         ):
-            with self.subTest(quant_type=quant_type), self.assertRaisesRegex(RuntimeError, "prequantized EP prepare"):
-                layer._prepare_with_ep_group(
-                        hidden_states,
-                        router_logits,
-                        quant_type=quant_type,
-                        allow_prequant=False,
-                    )
+            with (
+                self.subTest(quant_type=quant_type),
+                patch.object(self.prepare_finalize.logger, "warning_once") as warn,
+                self._fake_torch_ops(),
+            ):
+                out = layer._prepare_with_ep_group(
+                    hidden_states,
+                    router_logits,
+                    quant_type=quant_type,
+                    allow_prequant=False,
+                )
+                self.assertEqual(out.hidden_states.dtype, torch.bfloat16)
+                self.assertIsNone(out.pertoken_scale)
+                warn.assert_called_once()
 
     def test_ep_prequant_unknown_flag_is_conservative(self):
         """A layer without the attribute resolves to allow_prequant=False."""
@@ -583,16 +604,18 @@ class TestPrepareWithDpGroupPrequant(unittest.TestCase):
         layer = self._ep_layer()
         allow_prequant = prequant_allowed_by_source(SimpleNamespace(), unknown=False)
         self.assertFalse(allow_prequant)
-        with self.assertRaisesRegex(RuntimeError, "prequantized EP prepare"):
-            layer._prepare_with_ep_group(
+        with self._fake_torch_ops():
+            out = layer._prepare_with_ep_group(
                 hidden_states,
                 router_logits,
                 quant_type=QuantType.W8A8,
                 allow_prequant=allow_prequant,
             )
+        self.assertEqual(out.hidden_states.dtype, torch.bfloat16)
+        self.assertIsNone(out.pertoken_scale)
 
-    def test_ep_prequant_unchanged_when_flag_false(self):
-        """allow_prequant=True keeps the previous int8 EP behavior."""
+    def test_ep_prequant_with_allow_true_quantizes(self):
+        """allow_prequant=True keeps the int8 EP behavior."""
         hidden_states, router_logits = self._inputs()
         layer = self._ep_layer()
         with self._fake_torch_ops():

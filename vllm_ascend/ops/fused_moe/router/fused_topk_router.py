@@ -167,7 +167,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                     # ids are aligned with the local router logits and must not be
                     # gathered to the global prepare() layout (prepare() has not
                     # run yet, so that gather would also have no layout to use).
-                    if not _EXTRA_CTX.moe_route_before_gather:
+                    if not getattr(_EXTRA_CTX, "moe_route_before_gather", False):
                         prepare_finalize = _EXTRA_CTX.moe_comm_method.prepare_finalize
                         input_ids = prepare_finalize.all_gather_input_ids(input_ids)
                 else:

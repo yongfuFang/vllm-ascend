@@ -1118,6 +1118,9 @@ def test_routed_experts_forward_impl_runs_current_flow(
         router_logits=router_logits,
         replace_allreduce=is_sequence_parallel,
         quant_type=quant_type,
+        # The fixture sets apply_router_weight_on_input=True, so COMM-6 keeps
+        # the bf16 gather for this call.
+        allow_prequant=False,
     )
     quant_method.apply.assert_called_once()
     assert quant_method.apply.call_args.kwargs["layer"] is routed_experts

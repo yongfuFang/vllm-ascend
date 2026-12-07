@@ -31,6 +31,7 @@ from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.fused_moe import prepare_lora_indices
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_tokens_with_cat
@@ -46,9 +47,9 @@ from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
 
 # Quant schemes for which ``_prepare_with_ep_group`` hands quantized
 # activations to the dispatcher. One tuple per quantization branch below, so
-# the fail-fast guard and the branch that produces the int8/fp8/fp4 payload
-# stay in sync. W4A8 uses the same INT8 activation payload as W8A8; only the
-# expert weights differ.
+# the veto guard and the branch that produces the int8/fp8/fp4 payload stay in
+# sync. W4A8 uses the same INT8 activation payload as W8A8; only the expert
+# weights differ.
 _EP_PREQUANT_INT8_TYPES = (QuantType.W8A8, QuantType.W4A8)
 _EP_PREQUANT_MXFP8_TYPES = (QuantType.W8A8MXFP, QuantType.W4A8MXFP)
 _EP_PREQUANT_MXFP4_TYPES = (QuantType.W4A4MXFP,)
@@ -62,9 +63,19 @@ def _warn_prequant_router_weight_conflict() -> None:
     logger.warning_once(
         "apply_router_weight_on_input=True is incompatible with MoE prepare "
         "pre-quantization: token_dispatch multiplies hidden_states by "
-        "topk_weights, which cannot run on int8 activations. Falling back to "
-        "the bf16 gather for this layer."
+        "topk_weights, which cannot run on int8/fp8 activations. Falling back "
+        "to bf16 for this layer; the dispatcher quantizes after applying the "
+        "router weight."
     )
+
+
+def _device_supports_prequant() -> bool:
+    """Whether this device's MoE dispatcher consumes pre-quantized activations.
+
+    The 310P compatibility dispatcher keeps bf16 activations and quantizes
+    inside the grouped matmul, without reading a prepare-stage scale.
+    """
+    return not get_current_hardware_profile().supports(HardwareCapability.COMPATIBILITY_OP_IMPLEMENTATIONS)
 
 
 def _warn_prequant_lora_conflict() -> None:
@@ -465,25 +476,24 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         quant_type=QuantType.NONE,
         allow_prequant: bool = True,
     ) -> MoEPrepareOutput:
-        # The EP path quantizes inside prepare for some schemes and has no
-        # bf16 fallback of its own, so unlike the DP path it must fail fast:
-        # silently handing int8 activations to token_dispatch (which scales
-        # them by topk_weights) would produce garbage.
+        # The dispatcher has a fused quantizer for the no-scale case, so a
+        # veto (apply_router_weight_on_input) or an unsupported device falls
+        # back to bf16 instead of failing: token_dispatch applies the router
+        # weight first and quantizes when it builds the routing output.
         if not allow_prequant and quant_type in _EP_PREQUANT_QUANT_TYPES:
-            raise RuntimeError(
-                "apply_router_weight_on_input is incompatible with int8 prequantized EP prepare; disable one of them"
-            )
+            _warn_prequant_router_weight_conflict()
+        prequantize = allow_prequant and _device_supports_prequant()
 
         pertoken_scale = None
-        if quant_type in _EP_PREQUANT_INT8_TYPES:
+        if prequantize and quant_type in _EP_PREQUANT_INT8_TYPES:
             hidden_states, pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states, dst_type=torch.int8)
-        elif quant_type in _EP_PREQUANT_MXFP8_TYPES:
+        elif prequantize and quant_type in _EP_PREQUANT_MXFP8_TYPES:
             hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
                 hidden_states,
                 dst_type=torch.float8_e4m3fn,
                 scale_alg=self.dynamic_mx_quant_scale_alg,
             )
-        elif quant_type in _EP_PREQUANT_MXFP4_TYPES:
+        elif prequantize and quant_type in _EP_PREQUANT_MXFP4_TYPES:
             hidden_states, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
                 hidden_states,
                 dst_type=torch_npu.float4_e2m1fn_x2,
@@ -528,7 +538,8 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         only applies to int8 activation schemes. Per-token dynamic quant is
         row-wise, so quantizing before the row-wise gathers is value-identical
         to quantizing the gathered tensor; it just halves the bf16 payload.
-        Router logits stay bf16 (small, and gating needs the full range).
+        Router logits keep their dtype (small; route-before-gather may hand
+        over a packed int32 payload).
 
         Returns:
             MoEPrepareOutput with global tensors.
@@ -540,7 +551,10 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         # dequant multiplier the grouped matmul would otherwise compute after
         # the gather.
         pertoken_scale = None
-        prequantize = prequant_applicable(quant_type, self.moe_config.dp_size, self.moe_config.pcp_size)
+        prequantize = (
+            prequant_applicable(quant_type, self.moe_config.dp_size, self.moe_config.pcp_size)
+            and _device_supports_prequant()
+        )
         if prequantize:
             if lora_active:
                 # Quantized MoE LoRA (W8A8/W4A8) requires bf16 activations
