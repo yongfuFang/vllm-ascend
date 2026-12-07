@@ -173,29 +173,56 @@ uint64_t host_vmm_live_mappings() {
 
 int host_vmm_retry_rollbacks() {
   std::lock_guard<std::mutex> lock(g_mutex);
-  while (!g_pending.empty()) {
-    int rc = ReleaseLocal(g_pending.back());
-    if (rc) return rc;
-    g_pending.pop_back();
+  int first_rc = 0;
+  std::string first_error;
+  for (auto it = g_pending.begin(); it != g_pending.end();) {
+    int rc = ReleaseLocal(*it);
+    if (rc) {
+      if (!first_rc) {
+        first_rc = rc;
+        first_error = g_error;
+      }
+      ++it;
+    } else {
+      it = g_pending.erase(it);
+    }
   }
-  return 0;
+  if (first_rc) SetError(first_error);
+  return first_rc;
 }
 
 // Only after every user has stopped; also retries failed allocation rollbacks.
 int host_vmm_close_all() {
   std::lock_guard<std::mutex> lock(g_mutex);
+  int first_rc = 0;
+  std::string first_error;
+  auto record_error = [&](int rc) {
+    if (rc && !first_rc) {
+      first_rc = rc;
+      first_error = g_error;
+    }
+  };
   for (auto it = g_mappings.begin(); it != g_mappings.end();) {
     int rc = ReleaseLocal(it->second);
-    if (rc) return rc;
+    if (rc) {
+      record_error(rc);
+      ++it;
+      continue;
+    }
     ++g_free_calls;
     it = g_mappings.erase(it);
   }
-  while (!g_pending.empty()) {
-    int rc = ReleaseLocal(g_pending.back());
-    if (rc) return rc;
-    g_pending.pop_back();
+  for (auto it = g_pending.begin(); it != g_pending.end();) {
+    int rc = ReleaseLocal(*it);
+    if (rc) {
+      record_error(rc);
+      ++it;
+    } else {
+      it = g_pending.erase(it);
+    }
   }
-  return 0;
+  if (first_rc) SetError(first_error);
+  return first_rc;
 }
 
 struct HostSharedRegisteredResult {

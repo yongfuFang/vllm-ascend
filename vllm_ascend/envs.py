@@ -72,6 +72,15 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Total seconds a shared-Engram reader retries the owner control connection.
+    # The owner address may resolve before the owner finishes loading its
+    # tables, so startup waits here instead of delaying the model server.
+    # Valid values: positive ints. Default: 1800. This value is not sensitive.
+    "VLLM_ASCEND_ENGRAM_ATTACH_TIMEOUT_S": lambda: int(os.getenv("VLLM_ASCEND_ENGRAM_ATTACH_TIMEOUT_S", "1800")),
+    # Worker threads used by the shared-Engram owner to pack checkpoint rows
+    # into its DRAM table. Larger values overlap page-cache reads and copies.
+    # Valid values: positive ints. Default: 8. This value is not sensitive.
+    "VLLM_ASCEND_ENGRAM_LOAD_THREADS": lambda: int(os.getenv("VLLM_ASCEND_ENGRAM_LOAD_THREADS", "8")),
 }
 
 # end-env-vars-definition

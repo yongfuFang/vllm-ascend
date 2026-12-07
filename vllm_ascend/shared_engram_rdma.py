@@ -5,6 +5,7 @@ import argparse
 import json
 import signal
 import threading
+import time
 from pathlib import Path
 
 
@@ -29,6 +30,7 @@ def main():
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
+    started = time.monotonic()
     owner = SharedOwner(
         args.model,
         args.endpoint,
@@ -44,6 +46,7 @@ def main():
         endpoint=args.endpoint,
         metadata=owner.metadata,
         table_bytes=sum(t.numel() for t in owner.tables.values()),
+        load_seconds=round(time.monotonic() - started, 3),
     )
     if args.ready_file:
         path = Path(args.ready_file)

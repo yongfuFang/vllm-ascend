@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 
-def test_target_native_cleanup_stops_on_failure_and_retries(tmp_path):
+def test_native_cleanup_continues_and_retries(tmp_path):
     compiler = shutil.which("c++")
     if not compiler:
         pytest.skip("C++ compiler unavailable")
@@ -54,9 +54,11 @@ int main(int argc, char** argv) {
   g_pending.push_back(c); g_pending.push_back(d);
   assert(host_vmm_close_all() == 101);
   assert(g_error.find("acl=101") != std::string::npos);
-  // The target release stops at the first failure and retains later records.
+  // close_all now continues past failures: a stays retained, c stays pending,
+  // d is released in this pass.
   assert(g_mappings.size() == 1 && g_mappings.count(1));
-  assert(g_pending.size() == 2 && host_vmm_live_mappings() == 3);
+  assert(g_pending.size() == 1 && g_pending[0].logical_device == 3);
+  assert(g_free_calls == 0 && host_vmm_live_mappings() == 2);
   assert(host_vmm_retry_rollbacks() == 103);
   assert(g_pending.size() == 1 && g_pending[0].logical_device == 3);
   fail_devices = false;

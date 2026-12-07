@@ -330,3 +330,58 @@ def test_native_packer_mask_order_and_no_partial_write(width):
     ids[-1] = 4
     assert lib.engram_pack_rows(*args) != 0
     np.testing.assert_array_equal(output, before)
+
+
+def test_parallel_table_load_packs_weight_and_scale(rdma, tmp_path, monkeypatch):
+    rows = 10
+    weight = torch.arange(rows * 256, dtype=torch.int64).to(torch.uint8).reshape(rows, 256)
+    scale = torch.arange(rows * 8, dtype=torch.int64).to(torch.uint8).reshape(rows, 8)
+    save_file(
+        {"layers.1.engram.embed.weight": weight, "layers.1.engram.embed.scale": scale},
+        str(tmp_path / "engram.safetensors"),
+    )
+    monkeypatch.setattr(rdma, "ENGRAM_TABLE_LOAD_CHUNK_ROWS", 3)
+    packed = rdma._load_packed_table(
+        tmp_path,
+        {
+            "layers.1.engram.embed.weight": "engram.safetensors",
+            "layers.1.engram.embed.scale": "engram.safetensors",
+        },
+        "1",
+        {"rows": rows, "row_bytes": 264},
+        4,
+    )
+    assert packed.shape == (rows, 264)
+    torch.testing.assert_close(packed[:, :256], weight)
+    torch.testing.assert_close(packed[:, 256:], scale)
+
+
+def test_reader_connect_retries_until_owner_listens(rdma, monkeypatch):
+    attempts = []
+    wire = object()
+
+    def connect(address, timeout):
+        attempts.append((address, timeout))
+        if len(attempts) < 3:
+            raise ConnectionRefusedError("owner is still loading")
+        return wire
+
+    monkeypatch.setenv("VLLM_ASCEND_ENGRAM_ATTACH_TIMEOUT_S", "5")
+    monkeypatch.setattr(rdma, "ENGRAM_ATTACH_RETRY_INTERVAL_S", 0)
+    monkeypatch.setattr(rdma.socket, "create_connection", connect)
+    assert rdma._connect_owner("127.0.0.1:29500") is wire
+    assert attempts == [(("127.0.0.1", 29500), rdma.ENGRAM_CONNECT_TIMEOUT_S)] * 3
+
+
+def test_reader_connect_reports_owner_deadline(rdma, monkeypatch):
+    monkeypatch.setenv("VLLM_ASCEND_ENGRAM_ATTACH_TIMEOUT_S", "1")
+    monkeypatch.setattr(rdma, "ENGRAM_ATTACH_RETRY_INTERVAL_S", 0)
+    clock = iter([0.0, 2.0])
+    monkeypatch.setattr(rdma.time, "monotonic", lambda: next(clock))
+
+    def refuse(address, timeout):
+        raise ConnectionRefusedError("owner is down")
+
+    monkeypatch.setattr(rdma.socket, "create_connection", refuse)
+    with pytest.raises(TimeoutError, match=r"within 1s"):
+        rdma._connect_owner("127.0.0.1:29500")

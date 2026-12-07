@@ -12,7 +12,9 @@ import socket
 import socketserver
 import struct
 import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
 
@@ -20,8 +22,13 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
+from vllm_ascend import envs
+
 MAX_ROWS = 65536
 MAX_CONTROL_BYTES = 65536
+ENGRAM_TABLE_LOAD_CHUNK_ROWS = 1 << 20
+ENGRAM_ATTACH_RETRY_INTERVAL_S = 2.0
+ENGRAM_CONNECT_TIMEOUT_S = 120
 
 
 def _receive_exact(wire, size):
@@ -53,8 +60,45 @@ def _receive(wire):
 
 
 def _configure_socket(wire):
-    wire.settimeout(120)
+    wire.settimeout(ENGRAM_CONNECT_TIMEOUT_S)
     wire.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
+def _connect_owner(endpoint):
+    """Connect to an owner that may still be loading its table.
+
+    A stable owner address can resolve before the owner binds its control
+    socket, so retry here instead of blocking the deployment on owner startup.
+    """
+    deadline = envs.VLLM_ASCEND_ENGRAM_ATTACH_TIMEOUT_S
+    if deadline <= 0:
+        raise ValueError("VLLM_ASCEND_ENGRAM_ATTACH_TIMEOUT_S must be positive")
+    host, port = endpoint.rsplit(":", 1)
+    started = time.monotonic()
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return socket.create_connection((host, int(port)), ENGRAM_CONNECT_TIMEOUT_S)
+        except OSError as error:
+            elapsed = time.monotonic() - started
+            if elapsed >= deadline:
+                raise TimeoutError(
+                    f"Engram owner {endpoint} did not accept a connection within {deadline}s"
+                ) from error
+            print(
+                json.dumps(
+                    dict(
+                        stage="ATTACH_WAIT",
+                        endpoint=endpoint,
+                        attempt=attempt,
+                        elapsed_s=round(elapsed, 1),
+                        error=str(error),
+                    )
+                ),
+                flush=True,
+            )
+            time.sleep(ENGRAM_ATTACH_RETRY_INTERVAL_S)
 
 
 def checkpoint_metadata(model):
@@ -161,8 +205,8 @@ class RemoteReader:
         self.engine = None
         self.buffer = None
         metadata = checkpoint_metadata(model)
-        host, port = endpoint.rsplit(":", 1)
-        self.wire = socket.create_connection((host, int(port)), 120)
+        started = time.monotonic()
+        self.wire = _connect_owner(endpoint)
         _configure_socket(self.wire)
         try:
             _send(
@@ -189,6 +233,16 @@ class RemoteReader:
             self.engine = HixlEngine(f"{address}:{port}", torch.npu.current_device(), library_path)
             self.registration = self.engine.register(self.buffer)
             self.engine.check(self.engine.lib.engram_hixl_connect(self.engine.handle, self.peer))
+            print(
+                json.dumps(
+                    dict(
+                        stage="ATTACH_OK",
+                        endpoint=endpoint,
+                        seconds=round(time.monotonic() - started, 3),
+                    )
+                ),
+                flush=True,
+            )
         except BaseException:
             # Without a completed attach/drain, owner staging is retained conservatively.
             if self.engine is not None:
@@ -362,6 +416,34 @@ def _pack_lookup_rows(engine, stage, tables, plan, ids):
         )
 
 
+def _load_packed_table(root, index, layer, spec, workers):
+    """Pack both checkpoint suffixes into one row-major table.
+
+    Row ranges are disjoint, so a small pool overlaps the page-cache reads and
+    copies that dominate owner startup; the previous serial loop reached only
+    about 2.2 GB/s while the same host reads and copies at several times that.
+    """
+    rows = spec["rows"]
+    packed = torch.empty((rows, spec["row_bytes"]), dtype=torch.uint8)
+    jobs = []
+    for suffix, start, end in (("weight", 0, 256), ("scale", 256, spec["row_bytes"])):
+        key = f"layers.{layer}.engram.embed.{suffix}"
+        shard = index[key]
+        for begin in range(0, rows, ENGRAM_TABLE_LOAD_CHUNK_ROWS):
+            stop = min(begin + ENGRAM_TABLE_LOAD_CHUNK_ROWS, rows)
+            jobs.append((shard, key, start, end, begin, stop))
+
+    def copy_rows(job):
+        shard, key, start, end, begin, stop = job
+        with safe_open(root / shard, framework="pt", device="cpu") as file:
+            tensor = file.get_slice(key)
+            packed[begin:stop, start:end].copy_(tensor[begin:stop].contiguous().view(torch.uint8))
+
+    with ThreadPoolExecutor(max_workers=min(workers, len(jobs))) as pool:
+        list(pool.map(copy_rows, jobs))
+    return packed
+
+
 class SharedOwner(socketserver.ThreadingTCPServer):
     """Immutable DRAM table, with one leased host staging range per connection."""
 
@@ -382,17 +464,24 @@ class SharedOwner(socketserver.ThreadingTCPServer):
         self.lock = threading.Lock()
         root = Path(model)
         index = json.loads((root / "quant_model_weights.safetensors.index.json").read_text())["weight_map"]
+        load_threads = envs.VLLM_ASCEND_ENGRAM_LOAD_THREADS
+        if load_threads < 1:
+            raise ValueError("VLLM_ASCEND_ENGRAM_LOAD_THREADS must be positive")
         for layer, spec in self.metadata["tables"].items():
-            packed = torch.empty((spec["rows"], spec["row_bytes"]), dtype=torch.uint8)
-            for suffix, start, end in (("weight", 0, 256), ("scale", 256, spec["row_bytes"])):
-                key = f"layers.{layer}.engram.embed.{suffix}"
-                with safe_open(root / index[key], framework="pt", device="cpu") as file:
-                    tensor = file.get_slice(key)
-                    for row in range(0, spec["rows"], 1 << 20):
-                        stop = min(row + (1 << 20), spec["rows"])
-                        packed[row:stop, start:end].copy_(tensor[row:stop].contiguous().view(torch.uint8))
+            started = time.monotonic()
+            packed = _load_packed_table(root, index, layer, spec, load_threads)
             self.tables[layer] = packed
-            print(json.dumps(dict(stage="TABLE_LOADED", layer=layer, bytes=packed.numel())), flush=True)
+            print(
+                json.dumps(
+                    dict(
+                        stage="TABLE_LOADED",
+                        layer=layer,
+                        bytes=packed.numel(),
+                        seconds=round(time.monotonic() - started, 3),
+                    )
+                ),
+                flush=True,
+            )
         host, port = endpoint.rsplit(":", 1)
         super().__init__((host, int(port)), _OwnerConnection)
 
