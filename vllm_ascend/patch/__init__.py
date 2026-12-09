@@ -761,27 +761,7 @@
 #
 # ** 21. File: platform/patch_structured_output.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.sampling_params.SamplingParams._validate_structured_outputs`
-#      `vllm.v1.structured_output.StructuredOutputManager.grammar_init`
-#    Why:
-#       V1 structured outputs use one engine-level backend, while `backend=auto`
-#       resolves the backend per request. After one request initializes
-#       `xgrammar`, a later request that resolves to `guidance` can still reach
-#       the initialized `xgrammar` backend and crash during grammar compilation.
-#    How:
-#       Record the first resolved backend on the structured-output config and
-#       reject later requests that resolve to a different backend. Also guard
-#       `grammar_init` so requests that bypass API-side validation fail before
-#       backend grammar compilation.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/issues/43920
-#       https://github.com/vllm-project/vllm/pull/44401
-#    Future Plan:
-#       Remove this patch once upstream vLLM either enforces backend consistency
-#       before grammar compilation or safely handles mixed-backend grammar
-#       failures without killing the engine.
-#
-#   2. `vllm.v1.structured_output.backend_outlines.OutlinesGrammar.accept_tokens`
+#   1. `vllm.v1.structured_output.backend_outlines.OutlinesGrammar.accept_tokens`
 #    Why:
 #       After the outlines FSM finishes (e.g. the JSON is complete), the
 #       scheduler emits one more mask that allows EOS/stop tokens so the
@@ -803,7 +783,7 @@
 #       Remove this patch once upstream vLLM adds the terminal short-circuit
 #       to the outlines backend.
 #
-#   3. `xgrammar.GrammarCompiler.compile_json_schema`
+#   2. `xgrammar.GrammarCompiler.compile_json_schema`
 #    Why:
 #       vLLM #58067 (included in v0.32.0 and verified main) passes
 #       `separators=(",", ":")` when `disable_any_whitespace` is set. The
