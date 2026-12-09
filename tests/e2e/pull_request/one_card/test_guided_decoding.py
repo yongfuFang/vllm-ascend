@@ -22,7 +22,6 @@ from unittest.mock import patch
 
 import jsonschema
 import pytest
-from vllm.exceptions import VLLMValidationError
 from vllm.outputs import RequestOutput
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 
@@ -97,16 +96,18 @@ def test_guided_json_completion_xgrammar(sample_json_schema, request):
 @pytest.mark.timeout(1000)
 @pytest.mark.model(
     model_name=MODEL_NAME,
-    # disable_any_whitespace is only supported by xgrammar/guidance backends,
-    # so it cannot be enabled here (backend="auto").
+    # `backend="auto"` resolves a backend per request, so one engine can serve
+    # both an xgrammar-resolvable schema and a guidance-only schema.
     extra_kwargs={"seed": 0, "enforce_eager": True, "structured_outputs_config": {"backend": "auto"}},
 )
-def test_guided_auto_rejects_mixed_structured_output_backends(vllm_runner):
+def test_guided_auto_routes_mixed_structured_output_backends(vllm_runner):
     xgrammar_schema = {
         "type": "object",
         "properties": {"name": {"type": "string"}},
         "required": ["name"],
     }
+    # `multipleOf` is not supported by xgrammar, so this schema resolves to the
+    # guidance backend under `backend="auto"`.
     guidance_schema = {
         "type": "object",
         "properties": {"count": {"type": "integer", "multipleOf": 2}},
@@ -124,6 +125,8 @@ def test_guided_auto_rejects_mixed_structured_output_backends(vllm_runner):
 
     assert outputs is not None
     assert outputs[0] is not None
+    xgrammar_text = outputs[0].outputs[0].text
+    jsonschema.validate(instance=json.loads(xgrammar_text), schema=xgrammar_schema)
 
     guidance_params = SamplingParams(
         temperature=0.0,
@@ -132,5 +135,12 @@ def test_guided_auto_rejects_mixed_structured_output_backends(vllm_runner):
     )
     prompts = [f"Give an example JSON that fits this schema: {guidance_schema}"]
     inputs = vllm_runner.get_inputs(prompts)
-    with pytest.raises(VLLMValidationError, match="already using 'xgrammar'.*'guidance'"):
-        vllm_runner.model.generate(inputs, sampling_params=guidance_params)
+    # An engine backend is no longer latched by the first structured-output
+    # request, so this guidance request must be served instead of raising
+    # "only supports one backend per engine".
+    guidance_outputs = vllm_runner.model.generate(inputs, sampling_params=guidance_params)
+
+    assert guidance_outputs is not None
+    assert guidance_outputs[0] is not None
+    guidance_text = guidance_outputs[0].outputs[0].text
+    jsonschema.validate(instance=json.loads(guidance_text), schema=guidance_schema)
