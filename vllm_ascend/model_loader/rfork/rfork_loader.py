@@ -86,32 +86,51 @@ class _RForkLoadAborted(RuntimeError):
 class _RForkLoadCoordinator:
     """Keep Engram loader branches aligned across one deployment."""
 
-    def __init__(self, vllm_config: VllmConfig):
-        self.group: torch.distributed.ProcessGroup | None = None
+    def __init__(self, vllm_config: VllmConfig, model_config: ModelConfig):
+        self.groups: list[torch.distributed.ProcessGroup] = []
         self.size = 1
         if getattr(vllm_config, "engram_config", None) is None:
             return
-        from vllm.distributed.parallel_state import get_world_group
 
-        # The deployment world covers TP locality checks and node-local DP table sharing.
-        world = get_world_group()
-        if world.world_size > 1:
-            self.group = world.cpu_group
-            self.size = world.world_size
+        from vllm.distributed.parallel_state import (
+            get_dp_group,
+            get_pcp_group,
+            get_tp_group,
+            get_world_group,
+        )
+
+        # MRV2 loads the draft only on the last PP stage. The ranks within
+        # that stage form the Cartesian product of TP, PCP and DP groups.
+        # Reduce across each dimension to cover exactly those participants,
+        # without relying on an EP group or creating a new process group.
+        if (
+            _is_draft_model(vllm_config, model_config)
+            and getattr(vllm_config, "use_v2_model_runner", False)
+            and get_pp_group().world_size > 1
+        ):
+            groups = (get_tp_group(), get_pcp_group(), get_dp_group())
+        else:
+            groups = (get_world_group(),)
+
+        for group in groups:
+            if group.world_size > 1:
+                self.groups.append(group.cpu_group)
+                self.size *= group.world_size
 
     def _reduce(self, value: int, op: torch.distributed.ReduceOp) -> int:
-        if self.group is None:
+        if not self.groups:
             return value
         status = torch.tensor([value], dtype=torch.int32, device="cpu")
         try:
-            torch.distributed.all_reduce(status, op=op, group=self.group)
+            for group in self.groups:
+                torch.distributed.all_reduce(status, op=op, group=group)
         except Exception as exc:
             raise _RForkLoadAborted("RFork load coordination failed; restart the workers.") from exc
         return int(status.item())
 
     @contextmanager
     def stage(self, name: str, *, fallback: bool = True) -> Iterator[None]:
-        if self.group is None:
+        if not self.groups:
             yield
             return
         error: Exception | None = None
@@ -131,7 +150,7 @@ class _RForkLoadCoordinator:
             raise error
 
     def reuse_shared_weights(self, can_reuse: bool) -> bool:
-        if self.group is None:
+        if not self.groups:
             return can_reuse
         count = self._reduce(int(can_reuse), torch.distributed.ReduceOp.SUM)
         if count not in (0, self.size):
@@ -821,7 +840,7 @@ class RForkModelLoader(BaseModelLoader):
                 )
                 return _load_with_default_loader(vllm_config, model_config, self.load_config, prefix)
 
-            coordinator = _RForkLoadCoordinator(vllm_config)
+            coordinator = _RForkLoadCoordinator(vllm_config, model_config)
             try:
                 # Keep session and TransferEngine initialization inside fallback-protected RFork loading.
                 with coordinator.stage("session setup"):
