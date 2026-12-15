@@ -1097,6 +1097,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                         cpu_offload=cpu_offload,
                         dp_shared_memory=self.engram_dp_shared_memory,
                         local_vmm=get_ascend_config().engram_local_vmm,
+                        row_sharding=get_ascend_config().engram_ep8_row_sharding,
                         remote_reader=remote_reader,
                         shared_pool_dir=shared_pool_dir,
                         shared_pool_identity=shared_pool_identity,
@@ -1148,6 +1149,13 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
 
     def embed_input_ids(self, input_ids):
         return self.embed_tokens(input_ids)
+
+    def initialize_engram_row_buffer(self):
+        from .engram.edp_buffer import EngramEpdBuffer
+
+        tables = [self.layers[layer].engram.embed_tokens for layer in self.config.engram_layer_ids]
+        if tables and tables[0].row_sharding:
+            self._engram_row_buffer = EngramEpdBuffer(tables, self._engram_max_tokens)
 
     def prepare_engram(
         self,
@@ -1252,8 +1260,21 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         else:
             publish_mask()
         lookups = {}
-        tables = [self.layers[layer_id].engram.embed_tokens for layer_id in config.engram_layer_ids]
-        if participates:
+        layer_ids = config.engram_layer_ids
+        tables = [self.layers[layer_id].engram.embed_tokens for layer_id in layer_ids]
+        if participates and tables and getattr(tables[0], "row_sharding", False):
+            assert hashes is not None
+            local_indices = hashes.transpose(0, 1).to(torch.int32).contiguous()
+            for layer, values in zip(layer_ids, self._engram_row_buffer.fetch(local_indices), strict=True):
+                if output_buffers is not None:
+                    target = output_buffers[layer]
+                    target[: values.shape[0]].copy_(values)
+                    target[values.shape[0] : output_tokens].zero_()
+                    values = target
+                lookups[layer] = values
+                if ready_events is not None:
+                    ready_events[layer].record(torch.npu.current_stream())
+        elif participates:
             assert hashes is not None
             # One DP gather feeds every layer sharing the split table.
             gathered = gather_engram_hashes(hashes, dp_shared_memory=self.engram_dp_shared_memory)

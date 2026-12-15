@@ -74,6 +74,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         shared_pool_dir: str | None = None,
         shared_pool_identity: str | None = None,
         shared_pool_key: str | None = None,
+        row_sharding: bool = False,
     ) -> None:
         if local_vmm and (remote_reader is not None or shared_pool_dir):
             raise ValueError("Local Engram VMM cannot be combined with an external shared table")
@@ -105,6 +106,20 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             raise ValueError(
                 "Ascend Engram requires all DP replicas to share the same node and shared-memory namespace"
             )
+        self.row_sharding = row_sharding
+        if row_sharding and (
+            group is None
+            or group.world_size != 8
+            or get_tensor_model_parallel_world_size() != 1
+            or cpu_offload
+            or dp_shared_memory
+            or storage_dtype != torch.float8_e4m3fn
+            or len(head_sizes) != 24
+            or dim != 256
+            or block_size != 32
+        ):
+            raise ValueError("Engram HBM row sharding requires EDP8, TP1 and on-device native 24x256 MXFP8")
+        self._engram_dp_group = group
         if dp_shared_memory:
             if group is None or group.world_size <= 1:
                 raise ValueError("dp_shared_memory needs a node-local sharing group with more than one rank")
@@ -127,17 +142,25 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         self.n_hash_cols = len(head_sizes)
         self.tp_size = get_tensor_model_parallel_world_size()
         num_shards, head_rank = self._get_shard_info()
-        if self.n_hash_cols % num_shards:
-            raise ValueError(
-                f"Engram requires uniform head shards: {self.n_hash_cols} heads "
-                f"cannot be divided over {num_shards} TP x EDP shards. "
-                "Use a divisible topology or enable dp_shared_memory."
-            )
-        self.part_n_hash_cols = self.n_hash_cols // num_shards
-        self.head_start = head_rank * self.part_n_hash_cols
-        self.vocab_start_idx = sum(head_sizes[: self.head_start])
-        self.vocab_end_idx = sum(head_sizes[: self.head_start + self.part_n_hash_cols])
-        self.part_num_embeddings = self.vocab_end_idx - self.vocab_start_idx
+        if row_sharding:
+            from .edp_buffer import ep8_row_range
+
+            self.vocab_start_idx, self.vocab_end_idx = ep8_row_range(sum(head_sizes), group.rank_in_group)
+            self.part_n_hash_cols = self.n_hash_cols
+            self.head_start = 0
+            self.part_num_embeddings = self.vocab_end_idx - self.vocab_start_idx
+        else:
+            if self.n_hash_cols % num_shards:
+                raise ValueError(
+                    f"Engram requires uniform head shards: {self.n_hash_cols} heads "
+                    f"cannot be divided over {num_shards} TP x EDP shards. "
+                    "Use a divisible topology or enable dp_shared_memory."
+                )
+            self.part_n_hash_cols = self.n_hash_cols // num_shards
+            self.head_start = head_rank * self.part_n_hash_cols
+            self.vocab_start_idx = sum(head_sizes[: self.head_start])
+            self.vocab_end_idx = sum(head_sizes[: self.head_start + self.part_n_hash_cols])
+            self.part_num_embeddings = self.vocab_end_idx - self.vocab_start_idx
         weight, scales = self._allocate_weights()
         self.weight = nn.Parameter(weight, requires_grad=False)
         self.weight_scale_inv = nn.Parameter(scales, requires_grad=False) if scales is not None else None
@@ -211,7 +234,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 # Engram lookups) before the checkpoint is read, and a table of
                 # uninitialised rows poisons the stream enough to break the MoE
                 # routing later in that same forward.
-                torch.zeros(codes_shape, dtype=self.storage_dtype, device=device),
+                torch.zeros(codes_shape, dtype=self.storage_dtype, device="cpu" if self.row_sharding else device),
                 torch.zeros(scales_shape, dtype=self.scale_dtype, device=device) if quantized else None,
             )
         if self.local_vmm:
@@ -302,6 +325,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         if self._remote_reader is not None:
             return
         if param is self.weight:
+            if self.row_sharding and not param.numel():
+                raise RuntimeError("Reloading Engram row-sharded weights requires rebuilding the worker")
             self.load_checkpoint(self._checkpoint_path, self._checkpoint_key)
 
     def load_checkpoint(self, model_path, key, chunk_rows=65536):
@@ -377,6 +402,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         start, end = (self.vocab_start_idx, self.vocab_end_idx)
         with safe_open(root / index[key], framework="pt", device="cpu") as file:
             tensor = file.get_slice(key)
+            if getattr(self, "row_sharding", False):
+                end = min(end, tensor.get_shape()[0])
             source_dtype = tensor.get_dtype()
             if self.weight.dtype == torch.bfloat16:
                 if tensor.get_dtype() != "BF16":

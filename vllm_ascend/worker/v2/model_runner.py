@@ -348,6 +348,14 @@ class NPUModelRunner(GPUModelRunner):
         try:
             aux_layers = get_pd_dspark_aux_layer_ids(self.vllm_config)
             super().load_model(load_dummy_weights, *args, **kwargs)
+            if self.ascend_config.engram_ep8_row_sharding:
+                before = torch.npu.memory_allocated(self.device)
+                for module in self.model.modules():
+                    if hasattr(module, "initialize_engram_row_buffer") and module.has_engram:
+                        module.initialize_engram_row_buffer()
+                # Native DeepEP allocations are counted by the non-Torch
+                # memory snapshot. Account here for released staging scales.
+                self.model_memory_usage += torch.npu.memory_allocated(self.device) - before
             self.pd_dspark_aux_layer_ids = aux_layers
         finally:
             # Join even when weight loading fails: these threads touch the NPU
@@ -635,6 +643,13 @@ class NPUModelRunner(GPUModelRunner):
                 fill_mxfp_v_scale_cache(layer.v_cache_scale, value_scale_cache)
 
     def shutdown(self) -> None:
+        model = getattr(self, "model", None)
+        if model is not None:
+            for module in model.modules():
+                row_buffer = getattr(module, "_engram_row_buffer", None)
+                if row_buffer is not None:
+                    torch.npu.synchronize()
+                    row_buffer.close()
         # Drop C8 packet views before the parent collects tensors and
         # empties the allocator cache.
         entries = getattr(self, "_c8_mxfp_v_scale_caches", None)
