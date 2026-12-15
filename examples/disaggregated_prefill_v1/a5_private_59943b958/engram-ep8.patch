@@ -1,0 +1,113 @@
+Engram EP8 HBM row sharding | A5 Torch 2.10 | vLLM-Ascend 59943b958 + DeepEP-Ascend f5ea3045
+Apply from parent of ascend/ and DeepEP-Ascend/ with git apply. Rebuild DeepEP and prioritize its new build.
+EDP8 TP1 native MXFP8 24x256. Set engram_config cpu_offload=false dp_shared_memory=false embedding_across_dp=true and additional_config engram_ep8_row_sharding=true.
+--- a/ascend/vllm_ascend/ascend_config.py
++++ b/ascend/vllm_ascend/ascend_config.py
+@@ -724,6 +724,7 @@
+     # dispatch_ffn_combine's max_output_size; 0 falls back to 65536 there.
+     mega_moe_max_tokens: int = 0
+     deepgemm_mega_moe_low_latency: bool | None = None
++    engram_ep8_row_sharding: bool = False
+     enable_deepgemm_mega_gate: bool = False
+     enable_deepgemm_mhc_fp8_handoff: bool = False
+     ascend_log_path: str = dataclasses.field(
+--- a/ascend/vllm_ascend/models/deepseek_v41/engram/embedding.py
++++ b/ascend/vllm_ascend/models/deepseek_v41/engram/embedding.py
+@@ -152,7 +152,16 @@
+         if not all(in_the_same_node_as(get_tp_group().cpu_group)):
+             raise ValueError("Ascend Engram requires the TP ranks of one replica to stay on a single node")
+         group = get_engram_dp_group()
+-        remote_row_fetch = (
++        from vllm_ascend.ascend_config import get_ascend_config
++
++        self.stage_ep8 = getattr(get_ascend_config(), "engram_ep8_row_sharding", False)
++        if self.stage_ep8 and (
++            group is None or group.world_size != 8 or get_tensor_model_parallel_world_size() != 1
++            or cpu_offload or dp_shared_memory or storage_dtype != torch.float8_e4m3fn
++            or len(head_sizes) != 24 or dim != 256
++        ):
++            raise ValueError("EP8 row staging requires EDP8 TP1 and native 24x256 MXFP8 on device")
++        remote_row_fetch = self.stage_ep8 or (
+             group is not None and not cpu_offload and not dp_shared_memory
+             and len(head_sizes) % (get_tensor_model_parallel_world_size() * group.world_size) != 0
+         )
+@@ -188,7 +197,7 @@
+         # A large EP group can outnumber the hash heads.  In that topology
+         # head sharding would leave ranks idle, so the full flattened table is
+         # split by rows and DeepEP supplies remote rows at lookup time.
+-        self.edp_row_sharded = (
++        self.edp_row_sharded = self.stage_ep8 or (
+             self.dp_size > 1
+             and self._edp_group is not None
+             and self.n_hash_cols % (self.tp_size * self.dp_size) != 0
+@@ -319,7 +328,7 @@
+                 # Engram lookups) before the checkpoint is read, and a table of
+                 # uninitialised rows poisons the stream enough to break the MoE
+                 # routing later in that same forward.
+-                torch.zeros(codes_shape, dtype=self.storage_dtype, device=device),
++                torch.zeros(codes_shape, dtype=self.storage_dtype, device="cpu" if self.stage_ep8 else device),
+                 torch.zeros(scales_shape, dtype=self.scale_dtype, device=device) if quantized else None,
+             )
+         if self.local_vmm:
+--- a/ascend/vllm_ascend/models/deepseek_v41/engram/edp_buffer.py
++++ b/ascend/vllm_ascend/models/deepseek_v41/engram/edp_buffer.py
+@@ -90,6 +90,10 @@
+             max_tokens,
+             self.num_heads,
+         )
++        if getattr(tables[0], "stage_ep8", False):
++            torch.npu.synchronize()
++            torch.npu.empty_cache()
++            logger.info("EP8 before DeepEP free=%.3f GiB", torch.npu.mem_get_info()[0] / 2**30)
+         runtime = EngramBuffer(
+             group=self.group.device_group,
+             num_gpu_bytes=num_gpu_bytes,
+@@ -103,7 +107,16 @@
+         self.runtime = runtime
+         try:
+             runtime.set_config(entries_per_layer, self.hidden, max_tokens, self.num_heads, self.dtype, num_sf_packs)
+-            weights = [table.weight.detach().to(device=device, non_blocking=True).contiguous() for table in tables]
++            # The matched DeepEP-Ascend extension accepts CPU sources for synchronous H2D.
++            weights = [
++                table.weight.detach().contiguous() if getattr(table, "stage_ep8", False)
++                else table.weight.detach().to(device=device, non_blocking=True).contiguous()
++                for table in tables
++            ]
++            if getattr(tables[0], "stage_ep8", False):
++                if any(not w.is_cpu for w in weights):
++                    raise RuntimeError("EP8 staging unexpectedly materialized on NPU")
++                logger.info("EP8 CPU staging rows=%s, HBM destination, max_tokens=%d", entries_per_layer, max_tokens)
+             scales = self._gather_scales(device) if num_sf_packs else None
+             runtime.write(weights, sfs=scales)
+             # The source tensors may be host-UVA aliases.  Fence the HBM copy
+diff --git a/DeepEP-Ascend/csrc/buffers/engram.hpp b/DeepEP-Ascend/csrc/buffers/engram.hpp
+index 3de2f67..c34c1e6 100644
+--- a/DeepEP-Ascend/csrc/buffers/engram.hpp
++++ b/DeepEP-Ascend/csrc/buffers/engram.hpp
+@@ -104,11 +104,11 @@ public:
+             EP_HOST_ASSERT(storage.dim() == 2 and storage.size(0) == num_engram_entries_per_layer[layer_idx] and
+                            storage.size(1) == engram_hidden and storage.element_size() == engram_elem_size);
+             EP_HOST_ASSERT(storage.scalar_type() == (num_engram_sf_packs > 0 ? torch::kFloat8_e4m3fn : torch::kBFloat16));
+-            EP_HOST_ASSERT(storage.device().type() == TORCH_DEVICE_NPU and storage.is_contiguous());
++            EP_HOST_ASSERT((storage.is_cpu() or storage.device().type() == TORCH_DEVICE_NPU) and storage.is_contiguous());
+ 
+             ACL_CHECK(aclrtMemcpy(
+                 storage_ptr, storage.nbytes(),
+-                storage.data_ptr(), storage.nbytes(), ACL_MEMCPY_DEVICE_TO_DEVICE
++                storage.data_ptr(), storage.nbytes(), storage.is_cpu() ? ACL_MEMCPY_HOST_TO_DEVICE : ACL_MEMCPY_DEVICE_TO_DEVICE
+             ));
+             storage_ptr = math::advance_ptr<void>(storage_ptr, storage.nbytes());
+         }
+--- a/DeepEP-Ascend/csrc/comm/stream.hpp
++++ b/DeepEP-Ascend/csrc/comm/stream.hpp
+@@ -29,7 +29,9 @@
+ }
+ 
+ static bool is_stream_capturing(const c10_npu::NPUStream& stream) {
+-    return c10_npu::isStreamCapturingMayInitCtx(stream.stream());
++    aclmdlRICaptureStatus status{}; aclmdlRI model{};
++    TORCH_CHECK(aclmdlRICaptureGetInfo(stream.stream(), &status, &model) == ACL_SUCCESS, "capture status query failed");
++    return status == ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE;
+ }
+ 
+ }  // namespace deep_ep::comm
