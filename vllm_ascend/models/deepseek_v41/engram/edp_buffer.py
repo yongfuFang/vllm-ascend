@@ -64,6 +64,10 @@ class EngramEpdBuffer:
             max_tokens,
             self.num_heads,
         )
+        # DeepEP allocates outside the Torch allocator after checkpoint loading.
+        torch.npu.synchronize(device)
+        torch.npu.empty_cache()
+        logger.info("Engram before DeepEP allocation: %.2f GiB free", torch.npu.mem_get_info(device)[0] / 2**30)
         runtime = EngramBuffer(
             group=self.group.device_group,
             num_gpu_bytes=num_gpu_bytes,
@@ -73,6 +77,8 @@ class EngramEpdBuffer:
             qp_depth=qp_depth,
             restrict_rd_atomic=restrict_rd_atomic,
             explicitly_destroy=True,
+            # Allow the A5 allocator to use ordinary pages when 1 GiB pages are unavailable.
+            use_huge1g_page=False,
         )
         self.runtime = runtime
         try:
