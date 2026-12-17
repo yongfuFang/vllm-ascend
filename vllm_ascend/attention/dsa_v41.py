@@ -34,7 +34,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.kv_cache_interface import CircularBufferSpec
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.dsa_v1 import build_dspark_swa_indices, dsv4_dsa_overlap_stream
+from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, build_dspark_swa_indices, dsv4_dsa_overlap_stream
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
@@ -42,6 +42,8 @@ from vllm_ascend.core.kv_cache_interface import (
     get_storage_block_size,
 )
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.fused_inverse_rope_mxfp8_quant import fused_inverse_rope_mxfp8_quant
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -317,7 +319,11 @@ class AscendDSAV41Impl:
     """
 
     def __init__(self, prefix, role, topology, long_kv_source_prefix, index_k_source_prefix):
-        self.multistream_dsv4_dsa_overlap = get_ascend_config().multistream_dsv4_dsa_overlap
+        config = get_ascend_config()
+        self.multistream_dsv4_dsa_overlap = config.multistream_dsv4_dsa_overlap
+        self.fuse_inverse_rope_quant = config.enable_fused_inverse_rope_mxfp8_quant and (
+            get_current_hardware_profile().supports(HardwareCapability.FUSED_INVERSE_ROPE_MXFP8_QUANT)
+        )
         self.prefix = prefix
         self.layer_name = f"{prefix}.attn"
         self.role = role
@@ -790,6 +796,22 @@ class AscendDSAV41Impl:
                 attn, hidden_states, qr, positions, cos, sin, metadata, prepared_indexer
             )
             attention_output = self._forward_attention(attn, q, metadata, compressed_indices)
+            if self.fuse_inverse_rope_quant and metadata.swa.num_prefills and not oproj_tp_enable():
+                projector = attn.dsa_attn.dsa_attn.impl
+                if (
+                    type(projector)._forward_o_proj is AscendDSAImpl._forward_o_proj
+                    and projector.vllm_config.model_config.enforce_eager
+                    and projector.support_fp8_attention
+                    and getattr(projector.wo_a, "weight_scale", None) is not None
+                    and projector.n_local_groups == 8
+                    and attn.nope_head_dim == 448
+                    and num_tokens == hidden_states.shape[0]
+                ):
+                    packed = fused_inverse_rope_mxfp8_quant(attention_output, cos, sin)
+                    if packed is not None:
+                        projected = projector._wo_a_bmm(*packed)
+                        output[...] = projector.wo_b(projected.reshape(num_tokens, -1))
+                        return output
             AscendDSAV41Impl._apply_rotary(attn, attention_output, cos, sin, inverse=True)
         else:
             heads = attn.n_local_heads

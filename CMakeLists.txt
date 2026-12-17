@@ -227,6 +227,11 @@ endif()
 
 target_link_options(vllm_ascend_C PRIVATE "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/_cann_ops_custom/vendors/custom_transformer/op_api/lib")
 
+if(SOC_VERSION MATCHES "ascend950")
+  add_subdirectory(csrc/fused_inverse_rope_mxfp8_quant)
+  add_dependencies(vllm_ascend_C fused_inverse_rope_mxfp8_quant)
+endif()
+
 # Optional A2 shared-table transport; no dependency on HIXL's Python ABI.
 if(EXISTS "${ASCEND_HOME_PATH}/include/hixl/hixl.h")
   find_library(ENGRAM_HIXL_LIBRARY cann_hixl PATHS ${ASCEND_HOME_PATH}/lib64)

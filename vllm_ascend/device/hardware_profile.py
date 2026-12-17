@@ -109,6 +109,7 @@ class HardwareCapability(Enum):
     # Use npu_rotary_mul with adjacent pairs (rotary_mode="interleave").
     FUSED_ROTARY_MUL_INTERLEAVE = auto()
     # Pass ``glu_alpha`` and ``glu_bias`` to the fused dequant-SwiGLU-quant operator.
+    FUSED_INVERSE_ROPE_MXFP8_QUANT = auto()
     FUSED_SWIGLU_TUNING_ARGS = auto()
     # Select the compatibility GatedDeltaNet core and state-dtype implementation.
     GDN_COMPATIBILITY = auto()
@@ -373,6 +374,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
                     HardwareCapability.BGMV_SGMV_META_REGISTRATION,
                     HardwareCapability.CANN_MEGAMOE,
+                    HardwareCapability.FUSED_INVERSE_ROPE_MXFP8_QUANT,
                     HardwareCapability.CANN_MEGAMOE_MXFP,
                     HardwareCapability.NPU_TOP_K_TOP_P,
                     HardwareCapability.DEVICE_LENGTH_FLASH_ATTN,
