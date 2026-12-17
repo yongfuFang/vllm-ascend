@@ -9,6 +9,40 @@ import torch.distributed as dist
 from vllm.logger import logger
 
 
+def allocate_mxfp8_lookup(tokens, heads, width, device):
+    k = heads * width
+    return (
+        torch.zeros((tokens, k), dtype=torch.float8_e4m3fn, device=device),
+        torch.full((tokens, k // 64, 2), 127, dtype=torch.uint8, device=device),
+    )
+
+
+def stage_mxfp8_lookup(values, scales, hashes, out, output_tokens):
+    """Publish both fetch outputs to graph-stable WKV inputs, zeroing invalid heads and padded tokens."""
+    from vllm.triton_utils import triton
+
+    from vllm_ascend.ops.triton.engram_lookup import _stage_engram_mxfp8_kernel
+    from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+
+    if not 0 <= hashes.shape[0] <= output_tokens <= out[0].shape[0]:
+        raise ValueError("Invalid Engram output length")
+    if output_tokens:
+        init_device_properties_triton()
+        heads = hashes.shape[1]
+        width = values.shape[1] // heads
+        _stage_engram_mxfp8_kernel[(output_tokens, triton.cdiv(heads * width, 1024))](
+            values.view(torch.uint8),
+            scales,
+            hashes,
+            out[0].view(torch.uint8),
+            out[1].view(torch.int16),
+            hashes.shape[0],
+            HEADS=heads,
+            WIDTH=width,
+            BLOCK=1024,
+        )
+
+
 def ep8_row_range(total_rows: int, rank: int) -> tuple[int, int]:
     """DeepEP uses equal rank intervals in a logical table padded to 256 rows."""
     rows_per_rank = ((total_rows + 255) // 256 * 256) // 8
@@ -127,8 +161,8 @@ class EngramEpdBuffer:
             packed_scales.append(all_scales.view(torch.int16).contiguous())
         return packed_scales
 
-    def fetch(self, indices: torch.Tensor):
-        """Fetch all local layers in one collective and return graph-consumable BF16 rows."""
+    def fetch(self, indices: torch.Tensor, *, packed_outputs=None, output_tokens=None):
+        """Fetch all local layers in one collective and stage packed WKV inputs or return BF16 rows."""
         if self._closed or self.runtime is None:
             raise RuntimeError("EDP Engram buffer is closed")
         if indices.ndim != 3 or indices.shape[0] != len(self.tables) or indices.shape[2] != self.num_heads:
@@ -141,6 +175,11 @@ class EngramEpdBuffer:
         from .npu import dequantize_fetched_engram_mxfp8
 
         hooks = self.runtime.fetch(indices.clamp_min(0).contiguous(), use_tma_aligned_col_major_sf=False)
+        if packed_outputs is not None:
+            for hook, ids, out in zip(hooks, indices.unbind(0), packed_outputs, strict=True):
+                values, scales = hook()
+                stage_mxfp8_lookup(values, scales, ids, out, output_tokens)
+            return packed_outputs
         return [
             dequantize_fetched_engram_mxfp8(*hook(), layer_indices, self.hidden).flatten(1)
             for hook, layer_indices in zip(hooks, indices.unbind(0), strict=True)

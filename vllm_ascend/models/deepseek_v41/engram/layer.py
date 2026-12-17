@@ -31,14 +31,25 @@ class AscendEngram(nn.Module):
         self.q_weight = nn.Parameter(torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16))
         self.k_weight = nn.Parameter(torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16))
 
+    def supports_packed_lookup(self) -> bool:
+        from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
+
+        method = self.wkv.quant_method
+        if not isinstance(method, AscendW8A8MXFP8DynamicLinearMethod):
+            method = getattr(method, "quant_method", None)
+        return isinstance(method, AscendW8A8MXFP8DynamicLinearMethod) and method.group_size == 32
+
     def forward(
         self,
         hidden_states: torch.Tensor,
-        rows: torch.Tensor,
+        rows: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         token_mask: torch.Tensor,
         rotation: torch.Tensor | None,
     ) -> torch.Tensor:
-        kv = self.wkv(rows)
+        if isinstance(rows, tuple):
+            kv = self.wkv.quant_method.apply(self.wkv, rows, bias=None)
+        else:
+            kv = self.wkv(rows)
         if (
             rotation is None
             and hidden_states.device.type == "npu"
