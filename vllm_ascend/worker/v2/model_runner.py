@@ -564,6 +564,13 @@ class NPUModelRunner(GPUModelRunner):
             for module in self.model.modules():
                 if isinstance(module, DeepseekV41Compressor) and module.ratio == 2:
                     module.prepare_ring_compressor(self.max_num_tokens, self.device)
+        if self.ascend_config.prewarm_cannbotdsl and uses_a5_packed_cache():
+            from vllm_ascend.models.deepseek_v41.cannbot_warmup import precompile
+            from vllm_ascend.models.deepseek_v41.indexer import DeepseekV41Indexer
+
+            indexers = [module for module in self.model.modules() if isinstance(module, DeepseekV41Indexer)]
+            if indexers:
+                precompile(self.device, None)
         prepare_v41_source_rope(self)
         # Recreate along with KV initialization: profiling capture owns a
         # throwaway model state and must not leak event/buffer bindings.

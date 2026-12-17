@@ -643,6 +643,7 @@ class AscendConfig:
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_inverse_rope_mxfp8_quant: bool = False
+    prewarm_cannbotdsl: bool = False
     enable_fused_mc2: int = 0
     deepgemm_mega_moe: bool = False
     enable_mlapo: bool = True
