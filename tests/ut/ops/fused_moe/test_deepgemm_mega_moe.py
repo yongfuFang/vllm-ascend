@@ -162,7 +162,7 @@ def test_strided_checkpoint_weights_and_scales_pack_identically(context):
         torch.testing.assert_close(pair[1].view(torch.uint8), original[prefix + "_weight_scale"])
 
 
-@pytest.mark.parametrize("mode", ["model", "tp", "eplb", "input_weight", "activation", "lora"])
+@pytest.mark.parametrize("mode", ["model", "tp", "replicas_without_router", "input_weight", "activation", "lora"])
 def test_unsupported_config_fails_before_weight_conversion(context, mode):
     backend, config, group, dependency = context
     item = layer()
@@ -170,8 +170,8 @@ def test_unsupported_config_fails_before_weight_conversion(context, mode):
         config.model_config.hf_text_config.model_type = "other"
     if mode == "tp":
         backend.get_tensor_model_parallel_world_size = lambda: 2
-    if mode == "eplb":
-        item.router = SimpleNamespace(eplb_state=object())
+    if mode == "replicas_without_router":
+        item.moe_config.num_logical_experts -= 8
     if mode == "input_weight":
         item.apply_router_weight_on_input = True
     if mode == "activation":
@@ -346,6 +346,7 @@ def test_apply_fuses_shared_once_and_scales_only_routed_weights(context, scaling
     assert torch.equal(adapter.buffer.topk_weights[:2], weights * scaling_factor)
     assert torch.equal(adapter.buffer.topk_idx[:2], indices)
     assert torch.equal(weights, torch.full((2, 6), 0.25))
+    assert result.expert_tokens is None
     assert torch.equal(result.routed_out, torch.full_like(x, 2))
     kwargs = dependency.fp8_fp4_mega_moe.call_args.kwargs
     assert kwargs["activation_clamp"] == limit
@@ -353,6 +354,32 @@ def test_apply_fuses_shared_once_and_scales_only_routed_weights(context, scaling
     assert kwargs["shared_l2_weights"] is adapter.shared_l2_weights
     shared.layer.forward.assert_not_called()
     dependency.fp8_fp4_mega_moe.assert_called_once()
+
+
+def test_eplb_returns_fresh_local_counts_for_each_forward(context):
+    backend, _, _, dependency = context
+    item = layer(experts=416)
+    item.moe_config.num_logical_experts = 384
+    item.router = SimpleNamespace(eplb_state=object())
+    adapter = backend.DeepGemmExperts(item)
+
+    def record_counts(*args, cumulative_local_expert_recv_stats, **kwargs):
+        counts = cumulative_local_expert_recv_stats
+        assert counts.shape == (52,)
+        assert counts.dtype == torch.int32
+        assert torch.count_nonzero(counts) == 0
+        counts[0] += 6
+
+    dependency.fp8_fp4_mega_moe.side_effect = record_counts
+    x = torch.ones((1, 256), dtype=torch.bfloat16)
+    result_module = SimpleNamespace(FusedExpertsResult=SimpleNamespace)
+    with (
+        patch.object(torch.ops._C_ascend, "dynamic_mx_quant_out", create=True),
+        patch.dict(sys.modules, {"vllm_ascend.ops.fused_moe.moe_comm_method": result_module}),
+    ):
+        for _ in range(2):
+            result = adapter.apply(item, x, torch.ones((1, 6)), torch.zeros((1, 6), dtype=torch.int32))
+            assert result.expert_tokens.tolist() == [6] + [0] * 51
 
 
 @pytest.mark.parametrize("tokens", [0, 1024])

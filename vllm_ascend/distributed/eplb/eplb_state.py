@@ -368,6 +368,14 @@ class AscendEplbState(_eplb_state.EplbState):
         model_state._observed_load_mapping_generation = 0
         if hasattr(self, "_local_load_collection_mask"):
             return
+        # The profile path skips collect_global_load_stats. Materialize its
+        # lazy HCCL buffers before KV sizing, once per shared load window.
+        if self.is_async and self.device.type == "npu":
+            group = get_eplb_group().device_group
+            if group.size() > 1:
+                probe = torch.zeros(1, dtype=torch.int32, device=self.device)
+                all_reduce(probe, group=group)
+                torch.npu.current_stream(self.device).synchronize()
         self._local_load_collection_mask = torch.zeros(
             self.expert_load_window_size,
             dtype=torch.int32,

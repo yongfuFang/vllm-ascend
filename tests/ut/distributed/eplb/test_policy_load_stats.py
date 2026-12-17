@@ -131,8 +131,42 @@ def test_mapping_change_discards_old_samples():
     assert model_state._observed_load_mapping_generation == 2
 
 
+@pytest.mark.parametrize(
+    ("is_async", "device_type", "size", "expected"),
+    [(True, "npu", 8, 1), (True, "npu", 1, 0), (False, "npu", 8, 0), (True, "cpu", 8, 0)],
+)
+def test_load_stats_warm_up_shared_group_once(monkeypatch, is_async, device_type, size, expected):
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.is_async = is_async
+    state.device = SimpleNamespace(type=device_type)
+    state.expert_load_window_size = 3
+    group = MagicMock()
+    group.size.return_value = size
+    monkeypatch.setattr(state_module, "get_eplb_group", lambda: SimpleNamespace(device_group=group))
+    reduce = MagicMock()
+    monkeypatch.setattr(state_module, "all_reduce", reduce)
+    stream = MagicMock()
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda device: stream), raising=False)
+    zeros = torch.zeros
+    probe = object()
+
+    def allocate(*args, **kwargs):
+        if kwargs.get("device") is state.device:
+            return probe
+        return zeros(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "zeros", allocate)
+    for _ in range(2):
+        state._initialize_load_stats_state(SimpleNamespace(model=SimpleNamespace(num_moe_layers=2)))
+
+    assert reduce.call_count == stream.synchronize.call_count == expected
+    if expected:
+        reduce.assert_called_once_with(probe, group=group)
+
+
 def test_initialize_load_stats_adds_empty_commit_anchors():
     state = AscendEplbState.__new__(AscendEplbState)
+    state.is_async = False
     state.expert_load_window_size = 3
     model_state = _model_state(model=SimpleNamespace(num_moe_layers=2))
 
