@@ -124,3 +124,25 @@ def test_platform_leaves_non_engram_models_alone(engram_config):
     engram_config.model_config.architecture = "OtherModel"
     _validate_engram_config(engram_config)
     assert engram_config.engram_config is None
+
+
+@pytest.mark.parametrize(
+    "dp,tp,pcp,shard",
+    [(8, 1, 1, True), (4, 1, 1, True), (8, 2, 1, True), (8, 1, 2, True), (8, 1, 1, False)],
+)
+def test_a5_ep8_prefill(engram_config, dp, tp, pcp, shard):
+    from vllm_ascend.platform import _validate_engram_config
+
+    config = engram_config
+    config.engram_config.cpu_offload = False
+    config.engram_config.dp_shared_memory = False
+    config.engram_config.embedding_across_dp = True
+    config.parallel_config.data_parallel_size = dp
+    config.parallel_config.tensor_parallel_size = tp
+    config.parallel_config.prefill_context_parallel_size = pcp
+    config.additional_config = {"engram_ep8_row_sharding": shard}
+    if (dp, tp, pcp, shard) == (8, 1, 1, True):
+        _validate_engram_config(config)
+    else:
+        with pytest.raises(ValueError, match="embedding_across_dp"):
+            _validate_engram_config(config)
