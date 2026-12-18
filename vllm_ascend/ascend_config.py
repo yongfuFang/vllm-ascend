@@ -767,6 +767,7 @@ class AscendConfig:
                 raise ValueError("Shared host Engram does not support dummy loading or sleep mode")
         if (
             engram_config is not None
+            and engram_config.cpu_offload
             and not engram_config.dp_shared_memory
             # Qwen PLE owns private host tables; shared memory is opt-in via
             # dp_shared_memory and off by default for Qwen4Exp.

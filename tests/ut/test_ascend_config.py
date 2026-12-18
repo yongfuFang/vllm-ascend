@@ -2264,11 +2264,20 @@ class TestEngramSharedMemoryDefaults(TestBase):
                     enforce_eager=False,
                     is_moe=True,
                 )
-                config.engram_config = SimpleNamespace(dp_shared_memory=False)
+                config.engram_config = SimpleNamespace(cpu_offload=True, dp_shared_memory=False)
                 ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
                 with patch.object(_VllmConfig, "use_v2_model_runner", new_callable=PropertyMock, return_value=True):
                     ascend_config.derive_and_validate(config)
                 self.assertFalse(config.engram_config.dp_shared_memory)
+
+    def test_hbm_engram_does_not_acquire_host_sharing(self):
+        config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+        config.parallel_config.data_parallel_size = 8
+        config.engram_config = SimpleNamespace(cpu_offload=False, dp_shared_memory=False, embedding_across_dp=True)
+        ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
+        with patch.object(_VllmConfig, "use_v2_model_runner", new_callable=PropertyMock, return_value=True):
+            ascend_config.derive_and_validate(config)
+        self.assertFalse(config.engram_config.dp_shared_memory)
 
     def test_shared_tables_are_derived_for_mrv2_dp_or_pcp(self):
         topologies = (
@@ -2284,7 +2293,7 @@ class TestEngramSharedMemoryDefaults(TestBase):
                         config = VllmConfig(device_config=DeviceConfig(device="cpu"))
                         config.parallel_config.data_parallel_size = dp
                         config.parallel_config.prefill_context_parallel_size = pcp
-                        config.engram_config = SimpleNamespace(dp_shared_memory=shared)
+                        config.engram_config = SimpleNamespace(cpu_offload=True, dp_shared_memory=shared)
                         ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
                         with patch.object(
                             _VllmConfig, "use_v2_model_runner", new_callable=PropertyMock, return_value=use_v2
