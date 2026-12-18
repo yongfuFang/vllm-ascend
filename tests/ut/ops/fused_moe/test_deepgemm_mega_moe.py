@@ -437,3 +437,38 @@ def test_shared_post_load_preserves_only_the_two_fused_linears():
     method.process_weights_after_loading(layer=down)
     assert method.process_weights_after_loading(other) is original.return_value
     original.assert_called_once_with(other)
+
+
+def test_mega_gate_optional_dependency(context, tmp_path):
+    backend, *_ = context
+    load = backend._load_mega_gate
+    with patch.dict(sys.modules, {"_megag18": None}):
+        assert load() is None
+    load.cache_clear()
+    module = MagicMock(__file__=str(tmp_path / "_megag18.so"))
+    with patch.dict(sys.modules, {"_megag18": module}):
+        with pytest.raises(RuntimeError, match="Missing MegaGate JIT headers"):
+            load()
+        header = tmp_path / "deep_gemm/include/deep_gemm/mega_gate.hpp"
+        header.parent.mkdir(parents=True)
+        header.touch()
+        assert load() is load() is module.bf16_mega_gate
+        module.init.assert_called_once_with("fd5d22d", str(tmp_path / "deep_gemm"))
+
+
+def test_mega_gate_scale_and_placement(context):
+    backend, *_ = context
+    experts = object.__new__(backend.DeepGemmExperts)
+    experts.topk = 6
+    experts.buffer = SimpleNamespace(topk_idx=[0], topk_weights=[0])
+    state = MagicMock()
+    state.get_mega_gate_mapping.return_value = ("map", "counts", 3)
+    router = SimpleNamespace(eplb_state=state, bias_vl=None, routed_scaling_factor=2.0)
+    layer = SimpleNamespace(router=router, ascend_megamoe_fold_scale=0.25)
+    gate = SimpleNamespace(weight="weight", e_score_correction_bias="bias")
+    x = SimpleNamespace(shape=(1, 5120))
+    with patch.object(backend, "_load_mega_gate") as load:
+        experts._run_mega_gate(layer, gate, x, None)
+        load.return_value.assert_called_once_with(
+            x, "weight", 6, False, 0, 0.5, 3, bias="bias", to_physical_map="map", logical_count="counts", out=([0], [0])
+        )

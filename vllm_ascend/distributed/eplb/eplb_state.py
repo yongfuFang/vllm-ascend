@@ -71,6 +71,7 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
         self.allgather_expert_replica_routing_table: torch.Tensor | None = None
         self.allgather_record_tensor: torch.Tensor | None = None
         self.allgather_source_is_padding: torch.Tensor | None = None
+        self._mega_gate_mapping: tuple[torch.Tensor, torch.Tensor, int] | None = None
         self.local_expert_start = 0
         self.local_expert_count = 0
 
@@ -168,12 +169,28 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
             self.local_expert_start,
         )
 
+    def get_mega_gate_mapping(self) -> tuple[torch.Tensor, torch.Tensor, int]:
+        """Materialize the optional eager gate's int32 inputs once per placement."""
+        if self._mega_gate_mapping is None:
+            mapping = self.logical_to_physical_map
+            counts = self.logical_replica_count
+            if mapping is None or counts is None:
+                raise RuntimeError("MegaGate requires initialized EPLB mappings")
+            self._mega_gate_mapping = (
+                mapping.to(torch.int32).contiguous(),
+                counts.to(torch.int32).contiguous(),
+                get_ep_group().rank_in_group,
+            )
+        return self._mega_gate_mapping
+
     def refresh_expert_replica_routing_table(self) -> None:
         logical_to_physical_map = self.logical_to_physical_map
         logical_replica_count = self.logical_replica_count
         if logical_to_physical_map is None or logical_replica_count is None:
             raise RuntimeError("Cannot build the replica routing table before EPLB layer state is initialized.")
 
+        # Async EPLB commits can change a single layer's placement in place.
+        self._mega_gate_mapping = None
         new_routing_table = build_expert_replica_routing_table(
             logical_to_physical_map,
             logical_replica_count,

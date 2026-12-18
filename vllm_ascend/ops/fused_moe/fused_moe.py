@@ -526,10 +526,20 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         with self._sequence_parallel_context():
             shared_hidden_states = shared_experts_input if shared_experts_input is not None else hidden_states
             if getattr(self, "_deepgemm_mega_moe", False):
+                mega_gate = None
                 if self.is_internal_router:
-                    router_logits = self._compute_router_logits(hidden_states, router_logits)
+                    backend = getattr(self.routed_experts, "_deepgemm_mega_moe", None)
+                    if backend is not None and backend.can_use_mega_gate(
+                        self.routed_experts, self.gate, hidden_states, input_ids
+                    ):
+                        mega_gate = self.gate
+                    else:
+                        router_logits = self._compute_router_logits(hidden_states, router_logits)
                 result = self.routed_experts.forward_impl(
-                    hidden_states=hidden_states, router_logits=router_logits, input_ids=input_ids
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    input_ids=input_ids,
+                    mega_gate=mega_gate,
                 )
                 if self.ascend_shared_experts is not None:
                     routed_out, _ = result

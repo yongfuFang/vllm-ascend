@@ -165,7 +165,15 @@ def test_layer_state_builds_routing_table_and_preserves_captured_tensor(
         torch.tensor([[2, 2]], dtype=torch.int32),
     )
     captured_routing_table = layer_state.expert_replica_routing_table
+    mapping = layer_state.get_mega_gate_mapping()
+    assert mapping is layer_state.get_mega_gate_mapping()
+    assert mapping[0].dtype == mapping[1].dtype == torch.int32
+    assert mapping[2] == 1
+    layer_state.logical_to_physical_map[0, 0] = 3
     layer_state.refresh_expert_replica_routing_table()
+    refreshed = layer_state.get_mega_gate_mapping()
+    assert refreshed is not mapping
+    assert refreshed[0][0, 0].item() == 3
 
     assert captured_routing_table is old_routing_table
     assert layer_state.expert_replica_routing_table is captured_routing_table

@@ -696,6 +696,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
+        mega_gate: torch.nn.Module | None = None,
     ):
         forward_context = get_forward_context()
         # When static kernels are enabled, the forward pass runs twice
@@ -792,6 +793,10 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                     f"({hidden_states.shape[0]})"
                 )
             topk_ids, topk_weights = unpack_router_topk(router_logits, num_topk)
+        elif mega_gate is not None:
+            if num_source_tokens != hidden_states.shape[0] or pertoken_scale is not None:
+                raise RuntimeError("Unsupported MegaGate input layout")
+            topk_ids = self._deepgemm_mega_moe.buffer.topk_idx[:num_source_tokens]
         else:
             topk_weights, topk_ids = self._select_experts(
                 hidden_states=hidden_states,
@@ -801,15 +806,21 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             )
         self.ascend_pertoken_scale = pertoken_scale
         self.ascend_mc2_mask = mc2_mask
+        fused_experts_results: FusedExpertsResult
         try:
-            fused_experts_results: FusedExpertsResult = self.quant_method.apply(
-                layer=self,
-                x=hidden_states,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                shared_experts=None,
-                shared_experts_input=None,
-            )
+            if mega_gate is not None:
+                fused_experts_results = self._deepgemm_mega_moe.apply(
+                    self, hidden_states, None, None, gate=mega_gate, input_ids=input_ids
+                )
+            else:
+                fused_experts_results = self.quant_method.apply(
+                    layer=self,
+                    x=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    shared_experts=None,
+                    shared_experts_input=None,
+                )
         finally:
             self.ascend_pertoken_scale = None
             self.ascend_mc2_mask = None

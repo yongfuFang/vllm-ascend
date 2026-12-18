@@ -33,6 +33,31 @@ _DEEPGEMM_CUBE_CORES = 32
 _BUNDLED = "vllm_ascend.third_party.deep_gemm"
 
 
+# Validated V4.1 Flash EP8 prefill tiles, including alignment padding.
+_MEGA_GATE_ROWS = (8184, 8188, 8192)
+_MEGA_GATE_LOGICAL_EXPERTS = 384
+_MEGA_GATE_LAYOUT = (416, 6, 5120)  # physical experts, top-k, hidden size
+
+
+@cache
+def _load_mega_gate():
+    """The standalone gate extension is optional and does not replace bundled DeepGEMM."""
+    try:
+        module = importlib.import_module("_megag18")
+    except ModuleNotFoundError as exc:
+        if exc.name != "_megag18":
+            raise
+        logger.info("Optional _megag18 not installed, using standard routing")
+        return None
+
+    headers = Path(module.__file__).resolve().parent / "deep_gemm"
+    if not (headers / "include/deep_gemm/mega_gate.hpp").is_file():
+        raise RuntimeError(f"Missing MegaGate JIT headers under {headers}")
+    module.init("fd5d22d", str(headers))
+    logger.info("Loaded optional MegaGate from %s", module.__file__)
+    return module.bf16_mega_gate
+
+
 @cache
 def load_deepgemm():
     """Load once per worker; the build pins the native API and JIT headers."""
@@ -118,6 +143,14 @@ class DeepGemmExperts:
         self.topk = moe.experts_per_token
         self.activation_clamp = moe.swiglu_limit
         self.max_tokens = config.scheduler_config.max_num_batched_tokens
+        self._mega_gate_candidate = (
+            eplb_enabled
+            and group.world_size == 8
+            and self.max_tokens == max(_MEGA_GATE_ROWS)
+            and (self.num_experts, self.topk, self.hidden) == _MEGA_GATE_LAYOUT
+            and config.model_config.enforce_eager
+            and is_deepseek_v41(text)
+        )
         self.expert_tokens = (
             torch.empty(moe.num_local_experts, dtype=torch.int32, device=layer.w2_weight.device)
             if eplb_enabled else None
@@ -241,7 +274,73 @@ class DeepGemmExperts:
         packed_l1, packed_l2 = transform(self._shared_weight_pair(gate_up), self._shared_weight_pair(down))
         return shared, packed_l1, packed_l2
 
-    def apply(self, layer, x, topk_weights, topk_ids):
+    def can_use_mega_gate(self, layer, gate, x, ids):
+        if not self._mega_gate_candidate or x.shape[0] not in _MEGA_GATE_ROWS:
+            return False
+        from vllm_ascend.ascend_config import get_ascend_config
+        from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+
+        router = layer.router
+        state = router.eplb_state
+        if state is None or state.logical_to_physical_map is None or state.logical_replica_count is None:
+            return False
+        return (
+            _EXTRA_CTX.moe_comm_type == MoECommType.FUSED_MC2
+            and not _EXTRA_CTX.in_profile_run
+            and not get_ascend_config().enable_force_eplb
+            and state.logical_to_physical_map.shape[0] == _MEGA_GATE_LOGICAL_EXPERTS
+            and state.logical_replica_count.shape == (_MEGA_GATE_LOGICAL_EXPERTS,)
+            and x.dtype == torch.bfloat16
+            and x.ndim == 2
+            and x.is_contiguous()
+            and gate.weight.shape == (_MEGA_GATE_LOGICAL_EXPERTS, self.hidden)
+            and gate.weight.dtype == torch.bfloat16
+            and gate.weight.device == x.device
+            and gate.weight.is_contiguous()
+            and router.scoring_func == "sqrtsoftplus"
+            and router.renormalize
+            and router.tid2eid is None
+            and not router.use_grouped_topk
+            and router.custom_routing_function is None
+            and getattr(router, "capture_fn", None) is None
+            and ids is not None
+            and ids.numel() == x.shape[0]
+            and _load_mega_gate() is not None
+        )
+
+    def _run_mega_gate(self, layer, gate, x, input_ids):
+        router = layer.router
+        physical, counts, rank = router.eplb_state.get_mega_gate_mapping()
+        opts = {}
+        if router.bias_vl is not None:
+            from vllm_ascend.ops.fused_moe.router.fused_topk_router import DEEPSEEK_V4_IMAGE_SENTINEL_COUNT
+
+            lo = router.image_sentinel_lo
+            ids = input_ids.reshape(-1)
+            opts.update(
+                image_bias=router.bias_vl.float(),
+                image_token_mask=(ids >= lo) & (ids < lo + DEEPSEEK_V4_IMAGE_SENTINEL_COUNT),
+            )
+        count = x.shape[0]
+        kernel = _load_mega_gate()
+        assert kernel is not None
+        kernel(
+            x,
+            gate.weight,
+            self.topk,
+            False,
+            0,
+            router.routed_scaling_factor * getattr(layer, "ascend_megamoe_fold_scale", 1.0),
+            rank,
+            bias=gate.e_score_correction_bias,
+            to_physical_map=physical,
+            logical_count=counts,
+            out=(self.buffer.topk_idx[:count], self.buffer.topk_weights[:count]),
+            **opts,
+        )
+        logger.info_once("MegaGate active for EP8 prefill")
+
+    def apply(self, layer, x, topk_weights, topk_ids, *, gate=None, input_ids=None):
         from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
 
         count = x.shape[0]
@@ -249,15 +348,18 @@ class DeepGemmExperts:
         # them as E8M0. No device cast or staging copy is needed.
         scale = self.buffer.x_sf[:count].view(torch.uint8).view(count, self.hidden // 64, 2)
         torch.ops._C_ascend.dynamic_mx_quant_out(x, self.buffer.x[:count], scale)
-        self.buffer.topk_idx[:count].copy_(topk_ids)
-        # DeepInfer scales routed weights before SwiGLU/requantization. Shared
-        # experts have their own kernel path and must not receive this factor.
-        routed_weights = self.buffer.topk_weights[:count]
-        routed_scale = getattr(layer, "ascend_megamoe_fold_scale", 1.0)
-        if routed_scale == 1.0:
-            routed_weights.copy_(topk_weights)
+        if gate is not None:
+            self._run_mega_gate(layer, gate, x, input_ids)
         else:
-            torch.mul(topk_weights, routed_scale, out=routed_weights)
+            self.buffer.topk_idx[:count].copy_(topk_ids)
+            # DeepInfer scales routed weights before SwiGLU/requantization. Shared
+            # experts have their own kernel path and must not receive this factor.
+            routed_weights = self.buffer.topk_weights[:count]
+            routed_scale = getattr(layer, "ascend_megamoe_fold_scale", 1.0)
+            if routed_scale == 1.0:
+                routed_weights.copy_(topk_weights)
+            else:
+                torch.mul(topk_weights, routed_scale, out=routed_weights)
         out = torch.empty((count, self.hidden), dtype=torch.bfloat16, device=x.device)
         if self.expert_tokens is not None:
             self.expert_tokens.copy_(self.zero_expert_tokens, non_blocking=True)
